@@ -57,6 +57,20 @@ const SORT_SCORE_FIELD: Record<RiskTypeId, keyof SupplierRow> = {
   dependency: 'dependency_risk_score',
 }
 
+/** Short “what this page measures” blurbs under each pillar title. */
+const PILLAR_EXPLAINER: Record<RiskTypeId, string> = {
+  overall:
+    'The blended 0–100 score per supplier: operational PO behavior, financial health, country disruption signals, and spend concentration—combined with fixed pillar weights (missing pillars share their weight with the others).',
+  performance:
+    'How reliably suppliers execute on purchase orders: lateness, quality, fill rate, and rejections from your PO history—higher means worse operational delivery risk.',
+  financial:
+    'Stress from proxy-listed fundamentals (leverage, liquidity, margins, price volatility, trend) plus optional company news when live pulls run—higher means weaker or noisier financial position.',
+  geopolitical:
+    'Country-level exposure from live or batch signals: severe weather, earthquakes, disaster alerts, and conflict-related news—higher means more external disruption risk where the supplier sits.',
+  dependency:
+    'How exposed your portfolio is to each supplier: spend share, single-source materials, geographic concentration, spend volatility, and lead times—higher means harder substitution or concentration risk.',
+}
+
 function normalizeLevel(raw: unknown): string {
   if (raw == null || raw === '') return ''
   const s = String(raw).trim().toUpperCase()
@@ -74,9 +88,18 @@ function numOrNull(v: unknown): number | null {
 export default function AnalysisTab({
   overview,
   onReloadOverview,
+  onLiveDataRefresh,
+  liveRefreshing = false,
+  snapshotRevision,
+  alertsRefreshKey = 0,
 }: {
   overview: OverviewResponse | null
   onReloadOverview?: () => Promise<unknown>
+  /** Same as overview “Refresh data” — live fin/geo + alert scan (from App). */
+  onLiveDataRefresh?: () => void
+  liveRefreshing?: boolean
+  snapshotRevision?: string
+  alertsRefreshKey?: number
 }) {
   const [searchParams] = useSearchParams()
   const [riskType, setRiskType] = useState<RiskTypeId>('performance')
@@ -275,19 +298,38 @@ export default function AnalysisTab({
           <div className="h-10 w-1.5 rounded-full" style={{ backgroundColor: activeRiskMeta.color }} />
           <div>
             <h1 className="text-xl font-bold text-slate-900">{activeRiskMeta.label}</h1>
+            <p className="mt-1.5 max-w-3xl text-xs leading-relaxed text-slate-600">{PILLAR_EXPLAINER[riskType]}</p>
           </div>
         </div>
-        {onReloadOverview && (
-          <button
-            type="button"
-            onClick={handleSync}
-            disabled={syncing}
-            className="text-xs font-semibold px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50 shrink-0"
-          >
-            {syncing ? 'Syncing…' : 'Sync batch scores'}
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {onLiveDataRefresh ? (
+            <button
+              type="button"
+              onClick={() => onLiveDataRefresh()}
+              disabled={liveRefreshing}
+              className="text-xs font-semibold px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50 shrink-0"
+            >
+              {liveRefreshing ? 'Refreshing…' : 'Refresh data'}
+            </button>
+          ) : null}
+          {onReloadOverview ? (
+            <button
+              type="button"
+              onClick={handleSync}
+              disabled={syncing}
+              className="text-xs font-semibold px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50 shrink-0"
+            >
+              {syncing ? 'Syncing…' : 'Sync batch scores'}
+            </button>
+          ) : null}
+        </div>
       </div>
+      {snapshotRevision ? (
+        <p className="text-[10px] text-slate-500 -mt-2">
+          Last overview snapshot:{' '}
+          <span className="font-mono tabular-nums">{new Date(snapshotRevision).toLocaleString()}</span>
+        </p>
+      ) : null}
 
       {riskType === 'overall' && (
         <OverallWeightsPanel methodologyOverall={methodology?.overall as { components?: Array<{ id?: string; weight?: number; label?: string }> } | undefined} />
@@ -460,7 +502,12 @@ export default function AnalysisTab({
           />
         </div>
         <div className="space-y-4">
-          <PillarKpiTrend riskType={riskType} />
+          <PillarKpiTrend
+            riskType={riskType}
+            snapshotRevision={snapshotRevision}
+            alertsRefreshKey={alertsRefreshKey}
+            supplierRowsForTrendFallback={filteredRows}
+          />
           {methodology && (
             <MethodologyPanel methodology={methodology} activeRisk={METH_KEY[riskType]} />
           )}
@@ -526,11 +573,86 @@ const PILLAR_SUB_KPIS: Record<RiskTypeId, SubKpiDef[]> = {
   ],
 }
 
-/* computeSubKpiAvgs removed — sub-KPI data now fetched from stored snapshot trend endpoint */
+const COMP_FIELD_FOR_TREND: Record<RiskTypeId, keyof SupplierRow | null> = {
+  overall: null,
+  performance: 'perf_components',
+  financial: 'fin_components',
+  geopolitical: 'geo_components',
+  dependency: 'dep_components',
+}
 
-function PillarKpiTrend({ riskType }: { riskType: RiskTypeId; rows?: SupplierRow[] }) {
+function buildPillarTrendPointFromRows(rows: SupplierRow[], capturedAt: string): Record<string, unknown> {
+  const avg = (field: keyof SupplierRow): number | null => {
+    const vals: number[] = []
+    for (const r of rows) {
+      const v = r[field]
+      if (typeof v === 'number' && !Number.isNaN(v)) vals.push(v)
+    }
+    if (!vals.length) return null
+    return vals.reduce((a, b) => a + b, 0) / vals.length
+  }
+  return {
+    captured_at: capturedAt,
+    avg_overall: avg('overall_risk_score'),
+    avg_performance: avg('performance_risk_score'),
+    avg_financial: avg('financial_risk_score'),
+    avg_geo: avg('geopolitical_risk_score'),
+    avg_dependency: avg('dependency_risk_score'),
+  }
+}
+
+const NO_TREND_FALLBACK_ROWS: SupplierRow[] = []
+
+function buildKpiTrendPointFromRows(
+  rows: SupplierRow[],
+  compField: keyof SupplierRow,
+  defs: { key: string }[],
+  capturedAt: string,
+): Record<string, unknown> {
+  const sums: Record<string, number> = {}
+  const counts: Record<string, number> = {}
+  for (const d of defs) {
+    sums[d.key] = 0
+    counts[d.key] = 0
+  }
+  let n = 0
+  for (const row of rows) {
+    const comp = row[compField] as Record<string, unknown> | undefined
+    if (!comp || typeof comp !== 'object') continue
+    n += 1
+    for (const d of defs) {
+      const v = comp[d.key]
+      if (typeof v === 'number' && !Number.isNaN(v)) {
+        sums[d.key] += v
+        counts[d.key] += 1
+      }
+    }
+  }
+  const out: Record<string, unknown> = { captured_at: capturedAt, supplier_count: n }
+  for (const d of defs) {
+    const c = counts[d.key]
+    out[`avg_${d.key}`] = c > 0 ? Math.round((sums[d.key] / c) * 10000) / 10000 : null
+  }
+  return out
+}
+
+function PillarKpiTrend({
+  riskType,
+  snapshotRevision,
+  alertsRefreshKey = 0,
+  supplierRowsForTrendFallback,
+}: {
+  riskType: RiskTypeId
+  rows?: SupplierRow[]
+  snapshotRevision?: string
+  alertsRefreshKey?: number
+  /** When SQLite has no snapshot batches yet, derive one trend point from these rows (current overview). */
+  supplierRowsForTrendFallback?: SupplierRow[]
+}) {
+  const trendFallbackRows = supplierRowsForTrendFallback ?? NO_TREND_FALLBACK_ROWS
   const [pillarData, setPillarData] = useState<Record<string, unknown>[]>([])
   const [kpiData, setKpiData] = useState<Record<string, unknown>[]>([])
+  const [trendNote, setTrendNote] = useState<string | null>(null)
 
   const kpiKeys = PILLAR_TREND_KEYS[riskType]
   const subKpiDefs = PILLAR_SUB_KPIS[riskType]
@@ -544,20 +666,57 @@ function PillarKpiTrend({ riskType }: { riskType: RiskTypeId; rows?: SupplierRow
   }
 
   useEffect(() => {
-    axios
-      .get<{ points: Record<string, unknown>[] }>('/api/store/snapshots/trend')
-      .then((r) => setPillarData((r.data.points ?? []).slice().reverse()))
-      .catch(() => setPillarData([]))
-
+    let cancel = false
+    setTrendNote(null)
     const group = COMP_GROUP_MAP[riskType]
-    if (group) {
-      axios
-        .get<{ points: Record<string, unknown>[] }>(`/api/store/snapshots/trend/kpis?component_group=${group}`)
-        .then((r) => setKpiData((r.data.points ?? []).slice().reverse()))
-        .catch(() => setKpiData([]))
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [riskType])
+    const compField = COMP_FIELD_FOR_TREND[riskType]
+    const capIso = snapshotRevision || new Date().toISOString()
+    const subDefs = PILLAR_SUB_KPIS[riskType]
+
+    const pTrend = axios
+      .get<{ points: Record<string, unknown>[] }>('/api/store/snapshots/trend', { timeout: 30_000 })
+      .then((r) => r.data.points ?? [])
+      .catch(() => [] as Record<string, unknown>[])
+
+    const kTrend = group
+      ? axios
+          .get<{ points: Record<string, unknown>[] }>(
+            `/api/store/snapshots/trend/kpis?component_group=${encodeURIComponent(group)}`,
+            { timeout: 30_000 },
+          )
+          .then((r) => r.data.points ?? [])
+          .catch(() => [] as Record<string, unknown>[])
+      : Promise.resolve([] as Record<string, unknown>[])
+
+    Promise.all([pTrend, kTrend]).then(([pillarPtsRaw, kpiPtsRaw]) => {
+      if (cancel) return
+      let p = [...pillarPtsRaw].reverse()
+      let k = [...kpiPtsRaw].reverse()
+
+      if (p.length === 0 && trendFallbackRows.length > 0) {
+        p = [buildPillarTrendPointFromRows(trendFallbackRows, capIso)]
+        setTrendNote(
+          'Showing current overview averages. Use Refresh data on the main page to build multi-point history over time.',
+        )
+      }
+
+      if (
+        compField &&
+        k.length === 0 &&
+        trendFallbackRows.length > 0 &&
+        subDefs.length > 0
+      ) {
+        k = [buildKpiTrendPointFromRows(trendFallbackRows, compField, subDefs, capIso)]
+      }
+
+      if (!group) {
+        k = []
+      }
+
+      setPillarData(p)
+      setKpiData(k)
+    })
+  }, [riskType, snapshotRevision, alertsRefreshKey, trendFallbackRows])
 
   const hasPillarData = pillarData.length > 0 && pillarData.some((pt) =>
     kpiKeys.some((k) => {
@@ -577,7 +736,11 @@ function PillarKpiTrend({ riskType }: { riskType: RiskTypeId; rows?: SupplierRow
     return (
       <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-sm">
         <h3 className="text-sm font-semibold text-gray-500 mb-2 uppercase tracking-wider">KPI Trend</h3>
-        <p className="text-xs text-slate-400 text-center py-4">No snapshot data yet. Click &quot;Refresh data&quot; on the overview to start recording.</p>
+        <p className="text-xs text-slate-400 text-center py-4">
+          {trendFallbackRows.length === 0
+            ? 'Load the overview (open the app or use Refresh data), then pick filters to see trends.'
+            : 'No chartable scores for the current filters. Use Refresh data after suppliers have pillar scores.'}
+        </p>
       </div>
     )
   }
@@ -605,6 +768,9 @@ function PillarKpiTrend({ riskType }: { riskType: RiskTypeId; rows?: SupplierRow
     <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-sm space-y-4">
       <div>
         <h3 className="text-sm font-semibold text-gray-500 mb-1 uppercase tracking-wider">Pillar Score Trend</h3>
+        {trendNote ? (
+          <p className="text-[10px] text-amber-900/85 mb-2 leading-snug">{trendNote}</p>
+        ) : null}
         <p className="text-[10px] text-slate-400 mb-2">
           {pillarData.length === 1 ? 'Today\u2019s snapshot' : `${pillarData.length} snapshots`}
         </p>

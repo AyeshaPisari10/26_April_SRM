@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, startTransition } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState, startTransition } from 'react'
 import { useLocation } from 'react-router-dom'
 import axios from 'axios'
 import AlertsRail from '../components/overview/AlertsRail'
@@ -42,6 +42,11 @@ export default function LandingTab({
   const [materialLabels, setMaterialLabels] = useState<Record<string, string>>({})
   const [portfolioAlerts, setPortfolioAlerts] = useState<AlertRecord[]>([])
   const location = useLocation()
+
+  /* Scroll to top whenever we land on the overview (new route location key after Analysis, etc.). */
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0)
+  }, [location.key])
 
   useEffect(() => {
     let cancel = false
@@ -178,7 +183,7 @@ export default function LandingTab({
     <div className="min-h-full bg-[#e8ecf3] text-slate-900">
       <div className="mx-auto max-w-[1800px] px-3 py-4 ps-[max(0.75rem,env(safe-area-inset-left))] pe-[max(0.75rem,env(safe-area-inset-right))] pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-6 lg:px-8">
         {/* Reference: single white command bar — title, status, filters */}
-        <div className="mb-6 rounded-2xl border border-slate-200/90 bg-white shadow-[0_4px_24px_rgba(15,23,42,0.06)]">
+        <div className="sticky top-0 z-20 mb-6 rounded-2xl border border-slate-200/90 bg-white/95 shadow-[0_4px_24px_rgba(15,23,42,0.06)] backdrop-blur-sm supports-[backdrop-filter]:bg-white/90">
           <div className="border-b border-slate-100 px-4 py-5 sm:px-8 sm:py-6">
             <div className="flex flex-col gap-5">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -290,7 +295,11 @@ export default function LandingTab({
           </div>
         </div>
 
-        <TopStatsBar filtered={filtered} openAlertCount={openAlertCount} alertsRefreshKey={alertsRefreshKey} />
+        <TopStatsBar
+          filtered={filtered}
+          portfolioSummary={overview?.summary}
+          filterActive={filterActive}
+        />
 
         <section className="mb-6">
           <RiskDimensionSummaryCards
@@ -333,58 +342,19 @@ export default function LandingTab({
 
 function TopStatsBar({
   filtered,
-  openAlertCount,
-  alertsRefreshKey = 0,
+  portfolioSummary,
+  filterActive,
 }: {
   filtered: SupplierRow[]
-  openAlertCount: number
-  alertsRefreshKey?: number
+  portfolioSummary?: OverviewResponse['summary']
+  filterActive: boolean
 }) {
-  const [scopedAlertCount, setScopedAlertCount] = useState<number | null>(null)
-  const [alertsCountLoading, setAlertsCountLoading] = useState(true)
-
-  useEffect(() => {
-    let cancel = false
-    const ids = new Set(
-      filtered.map((r) => String(r.supplier_id || '').trim()).filter(Boolean),
-    )
-    if (ids.size === 0) {
-      setScopedAlertCount(0)
-      setAlertsCountLoading(false)
-      return () => {
-        cancel = true
-      }
-    }
-    setAlertsCountLoading(true)
-    axios
-      .get<{ alerts: { supplier_id?: string }[] }>(
-        '/api/alerts?status=open&severity=critical&limit=10000',
-      )
-      .then((r) => {
-        if (cancel) return
-        const list = r.data.alerts ?? []
-        const criticalIds = new Set(
-          filtered
-            .filter((row) => String(row.overall_risk_level || '').trim().toUpperCase() === 'CRITICAL')
-            .map((row) => String(row.supplier_id || '').trim())
-            .filter(Boolean),
-        )
-        const n = list.filter((a) => {
-          const sid = String(a.supplier_id || '').trim()
-          return criticalIds.has(sid)
-        }).length
-        setScopedAlertCount(n)
-      })
-      .catch(() => {
-        if (!cancel) setScopedAlertCount(null)
-      })
-      .finally(() => {
-        if (!cancel) setAlertsCountLoading(false)
-      })
-    return () => {
-      cancel = true
-    }
-  }, [filtered, alertsRefreshKey])
+  const criticalSupplierCount = useMemo(
+    () =>
+      filtered.filter((r) => String(r.overall_risk_level ?? '').trim().toUpperCase() === 'CRITICAL')
+        .length,
+    [filtered],
+  )
 
   const avg = avgScore(filtered, 'overall_risk_score')
   const dist = levelDistribution(filtered, 'overall_risk_level')
@@ -392,9 +362,11 @@ function TopStatsBar({
     ? (((dist.HIGH + dist.CRITICAL) / filtered.length) * 100).toFixed(1)
     : '0'
 
-  const alertValue = alertsCountLoading
-    ? '…'
-    : String(scopedAlertCount ?? openAlertCount)
+  const totalInOverview = portfolioSummary?.total_suppliers ?? filtered.length
+  const supplierSub = filterActive
+    ? `Filtered · ${filtered.length.toLocaleString()} of ${totalInOverview.toLocaleString()}`
+    : undefined
+
   return (
     <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
       <StatCard
@@ -402,6 +374,7 @@ function TopStatsBar({
         value={filtered.length.toLocaleString()}
         icon="📊"
         accent="bg-blue-50 text-blue-700 border-blue-200"
+        sub={supplierSub}
       />
       <StatCard
         label="High Risk Suppliers"
@@ -412,7 +385,7 @@ function TopStatsBar({
       />
       <StatCard
         label="Critical Alerts"
-        value={alertValue}
+        value={String(criticalSupplierCount)}
         icon="🔔"
         accent="bg-rose-50 text-rose-700 border-rose-200"
       />
@@ -446,10 +419,8 @@ function StatCard({
         <span className="text-lg">{icon}</span>
         <p className="text-[10px] font-bold uppercase tracking-wider opacity-70">{label}</p>
       </div>
-      <p className="mt-2 text-2xl font-bold tabular-nums">
-        {value}
-        {sub ? <span className="ml-1 text-sm font-medium opacity-60">{sub}</span> : null}
-      </p>
+      <p className="mt-2 text-2xl font-bold tabular-nums">{value}</p>
+      {sub ? <p className="mt-1 text-[10px] font-medium opacity-70 leading-snug">{sub}</p> : null}
     </div>
   )
 }

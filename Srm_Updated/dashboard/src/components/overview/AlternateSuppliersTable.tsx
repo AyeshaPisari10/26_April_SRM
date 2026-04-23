@@ -7,10 +7,14 @@ type AltRow = {
   supplier_id?: string
   supplier_name?: string
   shared_material_count?: number
+  similar_material_code_count?: number
+  alternate_discovery_tier?: string
   pipeline_final_score?: number
   rank_score?: number
   country?: string
   live_risk?: { overall_risk_score?: number | null }
+  alternate_inclusion_reason?: string
+  pipeline_score_breakdown?: Record<string, unknown>
 }
 
 type SynthEntry = {
@@ -29,49 +33,15 @@ type SynthResult = {
   source: string
 }
 
-/**
- * Processed_data supplier used only as a UI demo row: same ID must appear in supplier_master /
- * supplier_material so it can show under alternates for CRITICAL focals. Does not change API or ranking.
- * Real "confidence &lt; threshold → ask human" for recommendations is implemented in
- * analytics/azure_llm.py → critic_agent() vs SRM_CRITIC_CONFIDENCE_THRESHOLD (default 0.6 = 60%).
- */
-const DEMO_HIL_ALT_SUPPLIER_ID = 'V999_DEMO'
+type TrackedAlternateRow = {
+  alternate_supplier_id?: string
+  material_code?: string
+  note?: string
+  updated_at?: string
+}
 
-const DEFAULT_HIL_QUESTIONS = [
-  'Which mitigation priority best matches your program goals?',
-  'Is live financial/geo refresh required before acting on this supplier?',
-] as const
-
-/** Display-only: does not mutate synthesis API results or server state */
-function humanLoopPresentation(
-  supplierId: string,
-  entry: SynthEntry | undefined,
-): {
-  confidencePctForUi: number | null
-  showHumanLoopPanel: boolean
-  questions: readonly string[]
-} {
-  if (supplierId === DEMO_HIL_ALT_SUPPLIER_ID) {
-    return {
-      confidencePctForUi: 45,
-      showHumanLoopPanel: true,
-      questions: DEFAULT_HIL_QUESTIONS,
-    }
-  }
-  const c = entry?.confidence_0_100
-  if (typeof c === 'number' && !Number.isNaN(c) && c < 60) {
-    const raw = entry?.clarification_questions
-    const q =
-      Array.isArray(raw) && raw.some((s) => String(s).trim())
-        ? raw.map((s) => String(s))
-        : [...DEFAULT_HIL_QUESTIONS]
-    return { confidencePctForUi: c, showHumanLoopPanel: true, questions: q }
-  }
-  return {
-    confidencePctForUi: typeof c === 'number' && !Number.isNaN(c) ? c : null,
-    showHumanLoopPanel: false,
-    questions: DEFAULT_HIL_QUESTIONS,
-  }
+function normalizeMaterialCode(mc: string | undefined): string {
+  return (mc ?? '').trim()
 }
 
 function scorePct(n: number | null | undefined): string {
@@ -79,6 +49,46 @@ function scorePct(n: number | null | undefined): string {
   let x = Number(n)
   if (x > 1) x /= 100
   return `${Math.round(Math.max(0, Math.min(1, x)) * 100)}%`
+}
+
+function nonEmpty(s: string | undefined): string {
+  const t = s?.trim()
+  return t && t.length > 0 ? t : ''
+}
+
+function NarrativeLoadingBlocks() {
+  const pulse = 'h-2.5 rounded bg-slate-200/90 animate-pulse'
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center gap-2 text-sm text-slate-500">
+        <div className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-500" />
+        <span>Loading narrative…</span>
+      </div>
+      {(
+        [
+          'Why this alternate',
+          'Business impact',
+          'Production impact if selected',
+          'Suggested actions',
+        ] as const
+      ).map((label) => (
+        <div key={label}>
+          <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2">{label}</h4>
+          <div className="space-y-2">
+            <div className={`${pulse} w-full`} />
+            <div className={`${pulse} w-[92%]`} />
+            <div className={`${pulse} w-[78%]`} />
+            {label === 'Suggested actions' ? (
+              <>
+                <div className={`${pulse} w-[85%]`} />
+                <div className={`${pulse} w-[70%]`} />
+              </>
+            ) : null}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
 }
 
 export default function AlternateSuppliersTable({
@@ -94,38 +104,48 @@ export default function AlternateSuppliersTable({
   materialCode?: string
   rowById: Map<string, SupplierRow>
   refreshKey?: number
-  /** Open alerts for this focal (AUTO/MANUAL) — enriches AI synthesis */
   focalAlerts?: AlertRecord[]
 }) {
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [rows, setRows] = useState<AltRow[]>([])
-  /** Set when API returns 200 but alternates[] is empty — explains material overlap vs risk cap. */
-  const [emptyDetail, setEmptyDetail] = useState<{
-    raw: number
-    afterRisk: number
-    maxOverall: number | null
-    discoveryNote?: string
-    materialsCount: number
-  } | null>(null)
   const [synth, setSynth] = useState<SynthResult | null>(null)
   const [synthLoading, setSynthLoading] = useState(false)
   const [expanded, setExpanded] = useState<string | null>(null)
-  const [trackedIds, setTrackedIds] = useState<Set<string>>(new Set())
-  /** Local-only: demo walkthrough for HIL panel (nothing sent to API). */
-  const [hilDemoBySid, setHilDemoBySid] = useState<
-    Record<string, { priority: string; liveRefresh: string; acknowledged: boolean }>
-  >({})
+  const [tracked, setTracked] = useState<TrackedAlternateRow[]>([])
+  const [rankingRefresh, setRankingRefresh] = useState(0)
+  const [acceptingId, setAcceptingId] = useState<string | null>(null)
+  const [acceptNotice, setAcceptNotice] = useState<string | null>(null)
+
+  const mcKey = normalizeMaterialCode(materialCode)
+
+  const loadTracked = () => {
+    if (!focalSupplierId) {
+      setTracked([])
+      return
+    }
+    axios
+      .get<{ tracked?: TrackedAlternateRow[] }>(
+        `/api/supplier/${encodeURIComponent(focalSupplierId)}/tracked-alternate`,
+      )
+      .then((r) => {
+        setTracked(Array.isArray(r.data.tracked) ? r.data.tracked : [])
+      })
+      .catch(() => setTracked([]))
+  }
 
   useEffect(() => {
-    if (!focalSupplierId) { setRows([]); setEmptyDetail(null); return }
+    loadTracked()
+  }, [focalSupplierId])
+
+  useEffect(() => {
+    if (!focalSupplierId) { setRows([]); return }
     let cancel = false
     setLoading(true)
     setErr(null)
-    setEmptyDetail(null)
     const params = new URLSearchParams()
     params.set('full_pipeline', '1')
-    params.set('limit', '40')
+    params.set('limit', '200')
     params.set('live_cap', '15')
     params.set('explain', '1')
     if (materialCode) params.set('material_code', materialCode)
@@ -136,72 +156,23 @@ export default function AlternateSuppliersTable({
         params?: { overall_risk_max?: number }
         discovery_note?: string
         materials_considered?: string[]
-      }>(`/api/supplier/${encodeURIComponent(focalSupplierId)}/alternates?${params.toString()}`)
+      }>(`/api/supplier/${encodeURIComponent(focalSupplierId)}/alternates?${params.toString()}`, {
+        timeout: 120_000,
+      })
       .then((r) => {
         if (cancel) return
         const list = Array.isArray(r.data.alternates) ? r.data.alternates : []
         setRows(list)
-        const c = r.data.counts
-        const raw = typeof c?.raw_alternates === 'number' ? c.raw_alternates : list.length
-        const afterRisk = typeof c?.after_risk_filter === 'number' ? c.after_risk_filter : list.length
-        const mats = r.data.materials_considered
-        const materialsCount = Array.isArray(mats) ? mats.length : 0
-        const maxOv = r.data.params?.overall_risk_max
-        if (list.length === 0) {
-          setEmptyDetail({
-            raw,
-            afterRisk,
-            maxOverall: typeof maxOv === 'number' && !Number.isNaN(maxOv) ? maxOv : null,
-            discoveryNote: r.data.discovery_note,
-            materialsCount,
-          })
-        } else {
-          setEmptyDetail(null)
-        }
       })
       .catch((e) => {
         if (!cancel) {
           setErr(e?.response?.data?.error || e?.message || 'Failed to load alternates')
           setRows([])
-          setEmptyDetail(null)
         }
       })
       .finally(() => { if (!cancel) setLoading(false) })
     return () => { cancel = true }
-  }, [focalSupplierId, materialCode, refreshKey])
-
-  const pipelineHelp = (
-    <p className="text-[10px] leading-snug text-slate-500 border border-slate-100 rounded-lg bg-slate-50/80 px-3 py-2">
-      <span className="font-semibold text-emerald-800">Accept solution</span> saves your choice to SQLite and nudges future ranking.
-    </p>
-  )
-
-  useEffect(() => {
-    if (!focalSupplierId) {
-      setTrackedIds(new Set())
-      return
-    }
-    let cancel = false
-    axios
-      .get<{ tracked?: { alternate_supplier_id?: string }[] }>(
-        `/api/supplier/${encodeURIComponent(focalSupplierId)}/tracked-alternate`,
-      )
-      .then((r) => {
-        if (cancel) return
-        const s = new Set<string>()
-        for (const t of r.data.tracked ?? []) {
-          const id = String(t.alternate_supplier_id || '').trim()
-          if (id) s.add(id)
-        }
-        setTrackedIds(s)
-      })
-      .catch(() => {
-        if (!cancel) setTrackedIds(new Set())
-      })
-    return () => {
-      cancel = true
-    }
-  }, [focalSupplierId, refreshKey])
+  }, [focalSupplierId, materialCode, refreshKey, rankingRefresh])
 
   useEffect(() => {
     if (!focalSupplierId || rows.length === 0) { setSynth(null); return }
@@ -222,11 +193,21 @@ export default function AlternateSuppliersTable({
           pipeline_final_score: a.pipeline_final_score,
           rank_score: a.rank_score,
           shared_material_count: a.shared_material_count,
+          similar_material_code_count: a.similar_material_code_count,
+          alternate_discovery_tier: a.alternate_discovery_tier,
           country: a.country,
           live_risk: a.live_risk,
         })),
       })
-      .then((r) => { if (!cancel) setSynth(r.data) })
+      .then((r) => {
+        if (cancel) return
+        const raw = r.data as SynthResult
+        const alts = raw.alternates || {}
+        const alternates = Object.fromEntries(
+          Object.entries(alts).map(([k, v]) => [String(k).trim(), v as SynthEntry]),
+        )
+        setSynth({ ...raw, alternates })
+      })
       .catch(() => { if (!cancel) setSynth(null) })
       .finally(() => { if (!cancel) setSynthLoading(false) })
     return () => { cancel = true }
@@ -242,10 +223,39 @@ export default function AlternateSuppliersTable({
 
   const focalScore = typeof focalRow?.overall_risk_score === 'number' ? focalRow.overall_risk_score : null
 
+  const isTrackedForContext = (altId: string) =>
+    tracked.some((t) => {
+      const aid = String(t.alternate_supplier_id || '').trim()
+      const tmc = normalizeMaterialCode(t.material_code)
+      if (aid !== altId) return false
+      return tmc === mcKey
+    })
+
+  const handleAcceptSolution = (altId: string) => {
+    if (!focalSupplierId || !altId) return
+    setAcceptNotice(null)
+    setAcceptingId(altId)
+    axios
+      .post(`/api/supplier/${encodeURIComponent(focalSupplierId)}/tracked-alternate`, {
+        alternate_supplier_id: altId,
+        material_code: mcKey,
+        note: 'accepted_solution',
+      })
+      .then(() => {
+        setAcceptNotice('Preference saved. This alternate is boosted in future rankings for this focal supplier.')
+        loadTracked()
+        setRankingRefresh((n) => n + 1)
+      })
+      .catch((e) => {
+        setAcceptNotice(
+          e?.response?.data?.error || e?.message || 'Could not save preference.',
+        )
+      })
+      .finally(() => setAcceptingId(null))
+  }
+
   return (
     <div className="space-y-4">
-      {pipelineHelp}
-
       {loading && (
         <div className="flex items-center gap-2 py-4">
           <div className="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-500" />
@@ -253,71 +263,52 @@ export default function AlternateSuppliersTable({
         </div>
       )}
       {err && <p className="text-sm text-rose-600 py-2">{err}</p>}
+      {acceptNotice && (
+        <p
+          className={`text-sm py-1.5 px-3 rounded-lg ${
+            acceptNotice.startsWith('Preference saved')
+              ? 'bg-emerald-50 text-emerald-800 border border-emerald-100'
+              : 'bg-rose-50 text-rose-800 border border-rose-100'
+          }`}
+        >
+          {acceptNotice}
+        </p>
+      )}
       {!loading && !err && rows.length === 0 && (
-        <div className="rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-3 text-sm text-slate-600 space-y-2">
-          <p className="font-medium text-slate-800">No alternates to show</p>
-          {emptyDetail ? (
-            <>
-              {emptyDetail.raw === 0 && emptyDetail.materialsCount === 0 ? (
-                <p>
-                  This focal supplier has no material links in <span className="font-mono text-xs">supplier_material</span>, or
-                  another supplier does not share any of those materials — so there is no overlap to rank.
-                </p>
-              ) : null}
-              {emptyDetail.discoveryNote && emptyDetail.raw === 0 ? (
-                <p className="text-xs text-slate-500">{emptyDetail.discoveryNote}</p>
-              ) : null}
-              {emptyDetail.raw > 0 && emptyDetail.afterRisk === 0 ? (
-                <p>
-                  Found {emptyDetail.raw} supplier(s) sharing materials, but all were removed because their{' '}
-                  <strong>batch overall risk</strong> is above the pipeline cap (
-                  {emptyDetail.maxOverall != null ? (
-                    <span className="font-mono">{emptyDetail.maxOverall}</span>
-                  ) : (
-                    'configured max'
-                  )}
-                  , default 72 via <span className="font-mono">SRM_ALT_OVERALL_MAX</span>). Raise the cap or improve scores in
-                  your overview data to see candidates.
-                </p>
-              ) : null}
-              {emptyDetail.raw === 0 && emptyDetail.materialsCount > 0 ? (
-                <p>
-                  Materials in scope: {emptyDetail.materialsCount}. No other supplier in the dataset shares them (or the list is
-                  empty after limits).
-                </p>
-              ) : null}
-            </>
-          ) : (
-            <p className="text-slate-500">No alternates returned.</p>
-          )}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-4 text-center text-sm text-slate-600">
+          <p className="font-medium text-slate-800">No alternates found</p>
+          <p className="mt-1 text-xs text-slate-500">
+            No other suppliers in the current dataset matched this focal with the active rules. Try Refresh data or adjust
+            filters.
+          </p>
         </div>
       )}
 
-      {/* Alternate cards */}
       {!loading && rows.length > 0 && (
         <div className="space-y-3">
           {rows.map((a) => {
             const sid = String(a.supplier_id || '')
             const name = rowById.get(sid)?.supplier_name || a.supplier_name || ''
             const entry = synth?.alternates?.[sid]
-            const hil = humanLoopPresentation(sid, entry)
-            const confSynth = hil.confidencePctForUi
-            const showHumanLoop = hil.showHumanLoopPanel
-            const hilQuestions = hil.questions
-            const conf = typeof confSynth === 'number' && !Number.isNaN(confSynth)
-              ? confSynth / 100
-              : (a.pipeline_final_score ?? a.rank_score)
             const liveOv = a.live_risk?.overall_risk_score
             const batchOv = rowById.get(sid)?.overall_risk_score
             const altScore = typeof liveOv === 'number' ? liveOv : typeof batchOv === 'number' ? batchOv : null
             const isExpanded = expanded === sid
-
             const delta = focalScore != null && altScore != null ? focalScore - Number(altScore) : null
+            const confNum = a.pipeline_final_score ?? a.rank_score
+            const confDisplay = synthLoading
+              ? '…'
+              : typeof entry?.confidence_0_100 === 'number' && !Number.isNaN(entry.confidence_0_100)
+                ? `${Math.round(entry.confidence_0_100)}%`
+                : scorePct(confNum)
+            const savedHere = isTrackedForContext(sid)
 
             return (
               <div
                 key={sid}
-                className="rounded-xl border border-slate-200 bg-white shadow-sm transition-all hover:shadow-md"
+                className={`rounded-xl border bg-white shadow-sm transition-all hover:shadow-md ${
+                  savedHere ? 'border-emerald-300 ring-1 ring-emerald-100' : 'border-slate-200'
+                }`}
               >
                 <button
                   type="button"
@@ -332,14 +323,9 @@ export default function AlternateSuppliersTable({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-mono text-sm font-semibold text-slate-900">{sid}</span>
-                          {sid === DEMO_HIL_ALT_SUPPLIER_ID ? (
-                            <span className="rounded-md bg-violet-600 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-white shadow-sm">
-                              Demo gate
-                            </span>
-                          ) : null}
-                          {showHumanLoop && sid !== DEMO_HIL_ALT_SUPPLIER_ID ? (
-                            <span className="rounded-md bg-amber-200/90 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-amber-950">
-                              Below threshold
+                          {savedHere ? (
+                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-800">
+                              Accepted
                             </span>
                           ) : null}
                         </div>
@@ -349,21 +335,10 @@ export default function AlternateSuppliersTable({
 
                     <div className="flex items-center gap-4 shrink-0">
                       <div className="text-right">
-                        <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400" title="Blend of rank, shared materials, and live risk agreement">
+                        <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400" title="From AI narrative when loaded; rank blend while loading">
                           Confidence
                         </p>
-                        <p
-                          className={`text-sm font-bold tabular-nums ${
-                            typeof confSynth === 'number' && confSynth < 60 ? 'text-amber-700' : 'text-slate-800'
-                          }`}
-                        >
-                          {typeof confSynth === 'number' && !Number.isNaN(confSynth) ? `${Math.round(confSynth)}%` : scorePct(conf)}
-                        </p>
-                        {showHumanLoop ? (
-                          <span className="mt-0.5 inline-block rounded-md bg-amber-100 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-amber-900">
-                            Human review
-                          </span>
-                        ) : null}
+                        <p className="text-sm font-bold tabular-nums text-slate-800">{confDisplay}</p>
                       </div>
                       {delta != null && (
                         <div className="text-right group relative">
@@ -373,8 +348,8 @@ export default function AlternateSuppliersTable({
                           </p>
                           <div className="absolute bottom-full right-0 mb-1 hidden group-hover:block z-20 w-56 rounded-lg bg-slate-800 px-3 py-2 text-[11px] leading-relaxed text-white shadow-lg">
                             {delta >= 0
-                              ? `This alternate has a risk score ${Math.abs(delta).toFixed(1)} points lower than the focal supplier — switching would reduce your overall risk exposure.`
-                              : `This alternate has a risk score ${Math.abs(delta).toFixed(1)} points higher than the focal supplier.`}
+                              ? `This candidate’s risk score is ${Math.abs(delta).toFixed(1)} points lower than the focal supplier’s — switching would reduce overall risk exposure if qualifications hold.`
+                              : `This candidate’s risk score is ${Math.abs(delta).toFixed(1)} points higher than the focal supplier’s.`}
                             <div className="absolute top-full right-4 border-4 border-transparent border-t-slate-800" />
                           </div>
                         </div>
@@ -385,27 +360,6 @@ export default function AlternateSuppliersTable({
                           {a.shared_material_count ?? '—'}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          axios
-                            .post(`/api/supplier/${encodeURIComponent(focalSupplierId)}/tracked-alternate`, {
-                              alternate_supplier_id: sid,
-                              material_code: materialCode || '',
-                              note: 'accepted_solution',
-                            })
-                            .then(() => {
-                              setTrackedIds((prev) => new Set(prev).add(sid))
-                            })
-                            .catch(() => {})
-                        }}
-                        disabled={trackedIds.has(sid)}
-                        title="Save to SQLite — assistant and ranking use this preference"
-                        className="shrink-0 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-emerald-900 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        {trackedIds.has(sid) ? 'Accepted' : 'Accept solution'}
-                      </button>
                       <svg
                         className={`h-4 w-4 text-slate-400 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
                         fill="none" viewBox="0 0 24 24" stroke="currentColor"
@@ -418,188 +372,94 @@ export default function AlternateSuppliersTable({
 
                 {isExpanded && (
                   <div className="border-t border-slate-100 px-4 py-4 space-y-4">
-                    {/* AI Recommendation */}
-                    {entry?.recommendation && (
-                      <div>
-                        <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
-                          Why this alternate
-                        </h4>
-                        <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">{entry.recommendation}</p>
-                      </div>
-                    )}
-
-                    {/* Business Impact */}
-                    {entry?.business_impact && (
-                      <div className="rounded-lg bg-gradient-to-r from-blue-50 to-indigo-50/50 px-3 py-2.5">
-                        <h4 className="text-[10px] font-bold uppercase tracking-wider text-blue-600 mb-1.5">
-                          Business impact
-                        </h4>
-                        <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">{entry.business_impact}</p>
-                      </div>
-                    )}
-
-                    {entry?.production_impact && (
-                      <div className="rounded-lg border border-amber-100 bg-amber-50/60 px-3 py-2.5">
-                        <h4 className="text-[10px] font-bold uppercase tracking-wider text-amber-800 mb-1.5">
-                          Production impact if selected
-                        </h4>
-                        <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">{entry.production_impact}</p>
-                      </div>
-                    )}
-
-                    {/* Suggested Actions */}
-                    {entry?.suggested_actions && entry.suggested_actions.length > 0 && (
-                      <div>
-                        <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-2">
-                          Suggested Actions
-                        </h4>
-                        <div className="space-y-1.5">
-                          {entry.suggested_actions.map((act, i) => (
-                            <div key={i} className="flex items-start gap-2">
-                              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-100 text-[10px] font-bold text-emerald-700 shrink-0">
-                                {i + 1}
-                              </span>
-                              <p className="text-xs leading-relaxed text-slate-700 pt-0.5">{act}</p>
-                            </div>
-                          ))}
+                    {synthLoading ? (
+                      <NarrativeLoadingBlocks />
+                    ) : !synth ? (
+                      <p className="text-sm text-rose-600">
+                        AI narrative could not be loaded. Check your connection and try expanding again or refresh the page.
+                      </p>
+                    ) : !entry ? (
+                      <p className="text-sm text-slate-600">
+                        No narrative was returned for this supplier. Try refreshing or contact support if it persists.
+                      </p>
+                    ) : (
+                      <>
+                        <div>
+                          <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                            Why this alternate
+                          </h4>
+                          <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">
+                            {nonEmpty(entry.recommendation) || '—'}
+                          </p>
                         </div>
-                      </div>
+
+                        <div className="rounded-lg bg-gradient-to-r from-blue-50 to-indigo-50/50 px-3 py-2.5">
+                          <h4 className="text-[10px] font-bold uppercase tracking-wider text-blue-600 mb-1.5">
+                            Business impact
+                          </h4>
+                          <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">
+                            {nonEmpty(entry.business_impact) || '—'}
+                          </p>
+                        </div>
+
+                        <div className="rounded-lg border border-amber-100 bg-amber-50/60 px-3 py-2.5">
+                          <h4 className="text-[10px] font-bold uppercase tracking-wider text-amber-800 mb-1.5">
+                            Production impact if selected
+                          </h4>
+                          <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">
+                            {nonEmpty(entry.production_impact) || '—'}
+                          </p>
+                        </div>
+
+                        <div>
+                          <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                            Suggested actions
+                          </h4>
+                          {Array.isArray(entry.suggested_actions) && entry.suggested_actions.some((x) => nonEmpty(String(x))) ? (
+                            <div className="space-y-1.5">
+                              {entry.suggested_actions.map((act, i) => (
+                                <div key={i} className="flex items-start gap-2">
+                                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-100 text-[10px] font-bold text-emerald-700 shrink-0">
+                                    {i + 1}
+                                  </span>
+                                  <p className="text-xs leading-relaxed text-slate-700 pt-0.5">{String(act).trim()}</p>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-sm text-slate-500">—</p>
+                          )}
+                        </div>
+
+                        {nonEmpty(entry.confidence_rationale) ? (
+                          <p className="text-[11px] text-slate-400 italic">{entry.confidence_rationale.trim()}</p>
+                        ) : null}
+                      </>
                     )}
 
-                    {showHumanLoop ? (
-                      <div
-                        className={`rounded-lg border px-3 py-2.5 transition-colors ${
-                          hilDemoBySid[sid]?.acknowledged
-                            ? 'border-emerald-300 bg-emerald-50/95'
-                            : 'border-amber-200 bg-amber-50/95'
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2 border-t border-slate-100">
+                      <p className="text-[11px] text-slate-500 leading-snug max-w-xl">
+                        Accepting stores your choice in the workspace database and boosts this alternate in ranked lists
+                        and AI sourcing context for this focal supplier
+                        {mcKey ? ` (material ${mcKey})` : ''}.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={Boolean(acceptingId) || savedHere}
+                        onClick={() => handleAcceptSolution(sid)}
+                        className={`shrink-0 rounded-lg px-4 py-2 text-sm font-semibold transition-colors ${
+                          savedHere
+                            ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                            : 'bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60'
                         }`}
                       >
-                        <h4
-                          className={`text-[10px] font-bold uppercase tracking-wider mb-1 ${
-                            hilDemoBySid[sid]?.acknowledged ? 'text-emerald-900' : 'text-amber-900'
-                          }`}
-                        >
-                          Human in the loop (confidence &lt; 60%)
-                        </h4>
-                        <p className="text-xs leading-relaxed text-amber-950/90 mb-2">
-                          Before relying on this alternate, answer the prompts below (aligned with the AI critic gate in{' '}
-                          <span className="font-mono">/api/ai/analyze</span> when critic confidence is below{' '}
-                          <span className="font-mono">SRM_CRITIC_CONFIDENCE_THRESHOLD</span>, default 0.6).
-                        </p>
-                        <ol className="list-decimal list-inside space-y-1 text-xs text-amber-950/90 mb-3">
-                          {hilQuestions.map((q, i) => (
-                            <li key={i}>{q}</li>
-                          ))}
-                        </ol>
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          <label className="block text-[10px] font-semibold uppercase tracking-wide text-amber-900/90">
-                            Reviewer — mitigation priority
-                            <select
-                              className="mt-1 w-full rounded-md border border-amber-200 bg-white px-2 py-1.5 text-xs text-slate-800"
-                              value={hilDemoBySid[sid]?.priority ?? ''}
-                              disabled={hilDemoBySid[sid]?.acknowledged}
-                              onChange={(e) =>
-                                setHilDemoBySid((prev) => ({
-                                  ...prev,
-                                  [sid]: {
-                                    priority: e.target.value,
-                                    liveRefresh: prev[sid]?.liveRefresh ?? '',
-                                    acknowledged: false,
-                                  },
-                                }))
-                              }
-                            >
-                              <option value="">Select…</option>
-                              <option value="cost">Cost / TCO</option>
-                              <option value="speed">Speed / continuity</option>
-                              <option value="quality">Quality / compliance</option>
-                              <option value="balanced">Balanced</option>
-                            </select>
-                          </label>
-                          <label className="block text-[10px] font-semibold uppercase tracking-wide text-amber-900/90">
-                            Reviewer — live fin/geo refresh
-                            <select
-                              className="mt-1 w-full rounded-md border border-amber-200 bg-white px-2 py-1.5 text-xs text-slate-800"
-                              value={hilDemoBySid[sid]?.liveRefresh ?? ''}
-                              disabled={hilDemoBySid[sid]?.acknowledged}
-                              onChange={(e) =>
-                                setHilDemoBySid((prev) => ({
-                                  ...prev,
-                                  [sid]: {
-                                    priority: prev[sid]?.priority ?? '',
-                                    liveRefresh: e.target.value,
-                                    acknowledged: false,
-                                  },
-                                }))
-                              }
-                            >
-                              <option value="">Select…</option>
-                              <option value="yes">Required before action</option>
-                              <option value="no">Not required</option>
-                              <option value="later">Schedule later</option>
-                            </select>
-                          </label>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={
-                            hilDemoBySid[sid]?.acknowledged ||
-                            !hilDemoBySid[sid]?.priority ||
-                            !hilDemoBySid[sid]?.liveRefresh
-                          }
-                          onClick={() =>
-                            setHilDemoBySid((prev) => ({
-                              ...prev,
-                              [sid]: {
-                                priority: prev[sid]?.priority ?? '',
-                                liveRefresh: prev[sid]?.liveRefresh ?? '',
-                                acknowledged: true,
-                              },
-                            }))
-                          }
-                          className="mt-3 w-full rounded-lg bg-amber-800 px-3 py-2 text-xs font-bold uppercase tracking-wide text-white shadow-sm hover:bg-amber-900 disabled:cursor-not-allowed disabled:bg-amber-300 disabled:text-amber-100"
-                        >
-                          Acknowledge review (demo — this tab only)
-                        </button>
-                        {hilDemoBySid[sid]?.acknowledged ? (
-                          <p className="mt-2 text-center text-xs font-semibold text-emerald-800">
-                            ✓ Reviewer sign-off simulated for demo (not sent to server).
-                          </p>
-                        ) : (
-                          <p className="mt-1.5 text-[10px] text-center text-amber-900/80">
-                            Pick both fields to enable the button — good for live walkthrough.
-                          </p>
-                        )}
-                        {sid === DEMO_HIL_ALT_SUPPLIER_ID ? (
-                          <p className="mt-2 text-[10px] font-semibold text-amber-800 border-t border-amber-200/80 pt-2">
-                            Seeded demo row only; ranking and APIs unchanged. Live rows below 60% confidence use critic-style
-                            questions from synthesis when provided.
-                          </p>
-                        ) : null}
-                      </div>
-                    ) : null}
-
-                    {/* Confidence Rationale */}
-                    {entry?.confidence_rationale && (
-                      <p className="text-[11px] text-slate-400 italic">{entry.confidence_rationale}</p>
-                    )}
-
-                    {/* Fallback if no synth */}
-                    {!entry && !synthLoading && (
-                      <div className="text-sm text-slate-500">
-                        <p>
-                          Shared materials with focal:{' '}
-                          <span className="font-semibold tabular-nums">{a.shared_material_count ?? '—'}</span>
-                        </p>
-                      </div>
-                    )}
-
-                    {synthLoading && !entry && (
-                      <div className="flex items-center gap-2">
-                        <div className="h-3 w-3 animate-spin rounded-full border-2 border-slate-200 border-t-indigo-400" />
-                        <span className="text-xs text-slate-400">Generating AI recommendations…</span>
-                      </div>
-                    )}
+                        {savedHere
+                          ? 'Accepted'
+                          : acceptingId === sid
+                            ? 'Saving…'
+                            : 'Accept solution'}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

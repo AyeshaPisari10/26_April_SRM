@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -23,6 +24,26 @@ import pandas as pd
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 os.chdir(_HERE)
+
+
+def _json_safe_for_response(obj: Any) -> Any:
+    """Flask/json allow NaN tokens; browser JSON.parse rejects them — normalize for dashboard clients."""
+    if isinstance(obj, dict):
+        return {str(k): _json_safe_for_response(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe_for_response(v) for v in obj]
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return None
+        return obj
+    if isinstance(obj, (np.floating, np.integer)):
+        v = float(obj) if isinstance(obj, np.floating) else int(obj)
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+            return None
+        return v
+    if isinstance(obj, np.ndarray):
+        return _json_safe_for_response(obj.tolist())
+    return obj
 
 try:
     from dotenv import load_dotenv
@@ -801,12 +822,17 @@ def _build_overview(
         ttl = int(os.environ.get("SRM_OVERVIEW_CACHE_TTL_SEC", "0") or 0)
     except ValueError:
         ttl = 0
+    try:
+        micro_ttl = int(os.environ.get("SRM_OVERVIEW_MICRO_CACHE_SEC", "8") or 0)
+    except ValueError:
+        micro_ttl = 0
+    eff_ttl = ttl if ttl > 0 else micro_ttl
     now = time.time()
     if (
         _overview_cache is not None
-        and ttl > 0
+        and eff_ttl > 0
         and _overview_cache_ts is not None
-        and (now - _overview_cache_ts) < ttl
+        and (now - _overview_cache_ts) < eff_ttl
     ):
         return _overview_cache
 
@@ -900,6 +926,12 @@ def _build_overview(
             "countries": sorted(sm["country"].dropna().unique().tolist()),
             "material_classes": all_classes,
             "material_subclasses": all_subclasses,
+            "suppliers_loaded_from_master_file": int(
+                getattr(engine, "suppliers_loaded_from_master_file", len(rows)),
+            ),
+            "suppliers_removed_for_data_quality": int(
+                getattr(engine, "suppliers_removed_for_data_quality", 0),
+            ),
         },
         "meta": {
             "overview_generated_at": generated_at,
@@ -998,7 +1030,7 @@ def overview():
         live_fin_geo,
         get_correlation_id(),
     )
-    if do_refresh and _env_truthy("SRM_SNAPSHOT_ON_OVERVIEW_REFRESH"):
+    if do_refresh and not _env_truthy("SRM_DISABLE_SNAPSHOT_ON_OVERVIEW_REFRESH"):
         n, cap = srm_store.insert_snapshots_from_rows(
             _HERE,
             data["suppliers"],
@@ -1193,16 +1225,18 @@ def supplier_alternates(supplier_id):
             out["ai_explanation"] = alternate_engine.explain_alternates_agent(
                 out["alternates"][:7], sid, overview_by_id=by_id
             )
-        return jsonify(out)
+        return jsonify(_json_safe_for_response(out))
 
-    out = engine.get_alternate_suppliers(supplier_id, material_code=mc, limit=lim)
+    out = engine.get_alternate_suppliers_with_fallback(supplier_id, material_code=mc, limit=lim)
     by_id: dict[str, dict] = {}
 
     if ranked and out.get("alternates"):
         data = _build_overview()
         by_id = {str(r.get("supplier_id")): r for r in data.get("suppliers") or []}
         focal_row = by_id.get(sid)
-        preferred = srm_store.preferred_alternate_ids_for_focal(_HERE, sid, limit=80)
+        preferred = srm_store.preferred_alternate_ids_for_focal(
+            _HERE, sid, limit=80, material_code=mc
+        )
         out["alternates"] = alternate_ranking.rank_alternates(
             _HERE, sid, focal_row, list(out["alternates"]), by_id, user_preferred_alternate_ids=preferred
         )
@@ -1237,6 +1271,37 @@ def supplier_alternates(supplier_id):
         )
 
     return jsonify(out)
+
+
+@app.route("/api/alternates/counts", methods=["POST"])
+def alternate_counts_batch():
+    """Ranked alternate counts for many focal suppliers in one round-trip (shared overview build)."""
+    body = request.get_json(silent=True) or {}
+    raw = body.get("supplier_ids")
+    if not isinstance(raw, list):
+        return jsonify({"error": "supplier_ids array required"}), 400
+    ids = [str(x).strip() for x in raw if str(x).strip()][:100]
+    if not ids:
+        return jsonify({"counts": {}})
+    data = _build_overview()
+    by_id = {str(r.get("supplier_id")): r for r in data.get("suppliers") or []}
+    counts: dict[str, int] = {}
+    for sid in ids:
+        try:
+            pipe = alternate_engine.evaluate_alternates_full_pipeline(
+                engine,
+                _HERE,
+                sid,
+                material_code=None,
+                limit=200,
+                overview_by_id=by_id,
+                live_cap=0,
+            )
+            counts[sid] = len(pipe.get("alternates") or [])
+        except Exception:
+            logger.exception("alternate_counts_batch failed for %s", sid)
+            counts[sid] = 0
+    return jsonify({"counts": counts})
 
 
 @app.route("/api/supplier/<supplier_id>/tracked-alternate", methods=["GET", "POST"])
@@ -1331,7 +1396,10 @@ def _load_methodology_dict() -> dict:
     return {
         "performance": {
             "overall_weight": ow_perf,
-            "data_source": "Internal PO history (same expressions as analytics/scoring.apply_performance_score)",
+            "data_source": (
+                "Purchase-order history only: delivery timeliness, quality signals, fill rate, and rejections are "
+                "combined into one operational (performance) score per supplier."
+            ),
             "components": perf_components,
             "risk_levels": rules["performance_score"]["risk_levels"],
         },
@@ -1387,7 +1455,7 @@ def _load_methodology_dict() -> dict:
         },
         "geopolitical": {
             "overall_weight": ow_geo,
-            "data_source": "Open-Meteo, USGS, GDACS, Google News (live in RiskEngine; same weights in analytics pipeline)",
+            "data_source": "Open-Meteo, USGS, GDACS, Google News RSS",
             "risk_levels": {k: dict(v) for k, v in GEO_RISK_LEVELS.items()},
             "composite_formula": "geopolitical_risk_score = Σ (component_score × GEO_WEIGHTS[component])",
             "components": geo_components,
@@ -1430,10 +1498,14 @@ def _load_methodology_dict() -> dict:
             "risk_levels": dep_r["risk_levels"],
         },
         "overall": {
-            "data_source": "Weighted composite of operational, financial, geopolitical, and dependency scores (batch run)",
+            "data_source": (
+                "A single 0–100 score per supplier that blends operational, financial, geopolitical, and dependency risk "
+                "using fixed pillar weights (see below)."
+            ),
             "composite_formula": (
-                "overall_risk_score = normalized sum of pillar scores × weights from po_analytics_rules.json "
-                "(missing pillars reweighted among those present; live overview uses same weights when blending)."
+                "Operational, financial, geopolitical, and dependency scores are each multiplied by a target weight "
+                "(about 30% / 25% / 20% / 25%). If one pillar has no score yet, its share is spread across the pillars "
+                "that do have data so the weights still add to 100%."
             ),
             "components": [
                 {
@@ -1545,14 +1617,16 @@ def _react_tool_list_ranked_alternates(args: dict) -> str:
     lim = min(max(int(args.get("limit") or 15), 1), 40)
     mc = args.get("material_code")
     mc = str(mc).strip() if mc else None
-    raw = engine.get_alternate_suppliers(sid, material_code=mc, limit=lim)
+    raw = engine.get_alternate_suppliers_with_fallback(sid, material_code=mc, limit=lim)
     alts = raw.get("alternates") or []
     if not alts:
         return json.dumps(raw, default=str)
     data = _build_overview()
     by_id = {str(r.get("supplier_id")): r for r in data.get("suppliers") or []}
     focal_row = by_id.get(sid)
-    preferred = srm_store.preferred_alternate_ids_for_focal(_HERE, sid, limit=80)
+    preferred = srm_store.preferred_alternate_ids_for_focal(
+        _HERE, sid, limit=80, material_code=mc
+    )
     raw["alternates"] = alternate_ranking.rank_alternates(
         _HERE, sid, focal_row, list(alts), by_id, user_preferred_alternate_ids=preferred
     )
@@ -1927,6 +2001,13 @@ def metrics_query():
     body = request.json or {}
     qname = body.get("query")
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
+    params = dict(params)
+    _qs_ps = (request.args.get("period_start") or "").strip()
+    _qs_pe = (request.args.get("period_end") or "").strip()
+    if _qs_ps:
+        params["period_start"] = _qs_ps
+    if _qs_pe:
+        params["period_end"] = _qs_pe
     try:
         out = metrics_api.run_query(str(qname), params, srm_root=_HERE, get_overview=_build_overview)
     except ValueError as e:
@@ -2145,10 +2226,16 @@ def ai_synthesize_alternates():
                 "body": str(x.get("body") or "")[:400],
             })
 
-    result = langgraph_orchestrator.synthesize_alternate_narrative(
-        focal, focal_data, raw_alts, focal_alerts=focal_alerts or None,
-    )
-    return jsonify(result)
+    try:
+        result = langgraph_orchestrator.synthesize_alternate_narrative(
+            focal, focal_data, raw_alts, focal_alerts=focal_alerts or None,
+        )
+    except Exception:
+        logger.exception("ai_synthesize_alternates failed for focal=%s", focal)
+        result = langgraph_orchestrator._fallback_alternate_narrative(
+            focal, focal_data, raw_alts, focal_alerts=focal_alerts or None,
+        )
+    return jsonify(_json_safe_for_response(result))
 
 
 @app.route("/api/ai/synthesize/alert", methods=["POST"])

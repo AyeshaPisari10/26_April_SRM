@@ -45,6 +45,12 @@ def _format_dates_for_csv(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def run_pipeline(srm_root: Path, config_path: Path) -> Path:
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(Path(srm_root).resolve() / ".env")
+    except ImportError:
+        pass
     cfg = load_config(config_path)
     sources = load_sources(cfg, srm_root)
 

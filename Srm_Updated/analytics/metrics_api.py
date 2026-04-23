@@ -26,26 +26,112 @@ def _get_risk_engine(srm_root: Path) -> Any:
     return _risk_engine_by_root[key]
 
 
-def _po_operational_monthly_trend(srm_root: Path, *, limit_months: int = 24) -> dict[str, Any]:
+def _period_yyyymm(s: str | None) -> Any | None:
+    """Parse YYYY-MM to pandas Period(M), or None."""
+    if not s or not str(s).strip():
+        return None
+    import pandas as pd
+
+    raw = str(s).strip()[:7]
+    try:
+        return pd.Period(raw, freq="M")
+    except (ValueError, TypeError):
+        return None
+
+
+def _optional_int(v: Any) -> int | None:
+    if v is None or v == "":
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _po_operational_monthly_trend(
+    srm_root: Path,
+    *,
+    limit_months: int = 24,
+    window_months: int = 1,
+    period_start: str | None = None,
+    period_end: str | None = None,
+    year: int | None = None,
+    month: int | None = None,
+    supplier_id: str | None = None,
+    supplier_ids: str | None = None,
+    material: str | None = None,
+    active_status: str | None = None,
+) -> dict[str, Any]:
     """
-    Monthly rollups from Processed_data/po_data.csv (Excel export equivalent).
-    Bucket = calendar month of arrival_date; requires arrival for delay/quality context.
+    PO line rollups by arrival month from Processed_data/po_data.csv.
+    window_months=1: one point per calendar month.
+    window_months=3|6: rolling window of that many calendar months, label = ending month.
+    Optional filters: period_start/end (YYYY-MM), year/month, supplier_id, supplier_ids (comma),
+    material (exact code), active_status.
     """
     import pandas as pd
 
     po_path = srm_root / "Processed_data" / "po_data.csv"
     if not po_path.exists():
-        return {"points": [], "source_file": str(po_path), "note": "po_data.csv missing"}
+        return {"points": [], "note": "no data", "filter_meta": {}}
 
     po = pd.read_csv(po_path)
     if po.empty:
-        return {"points": [], "note": "empty po_data"}
+        return {"points": [], "note": "no data", "filter_meta": {}}
 
     po["arrival_date"] = pd.to_datetime(po["arrival_date"], errors="coerce")
     po["po_due_date"] = pd.to_datetime(po["po_due_date"], errors="coerce")
     po = po[po["arrival_date"].notna()].copy()
     if po.empty:
-        return {"points": [], "note": "no rows with arrival_date"}
+        return {"points": [], "note": "no data", "filter_meta": {}}
+
+    po["month"] = po["arrival_date"].dt.to_period("M")
+    years_list = sorted(po["arrival_date"].dt.year.dropna().unique().astype(int).tolist())
+    suppliers_list = sorted(po["supplier_id"].dropna().astype(str).unique().tolist())[:500]
+    materials_list = sorted(po["material"].dropna().astype(str).unique().tolist())[:400]
+    statuses_list: list[str] = []
+    if "active_status" in po.columns:
+        statuses_list = sorted(po["active_status"].dropna().astype(str).unique().tolist())
+    filter_meta: dict[str, Any] = {
+        "years": years_list,
+        "suppliers": suppliers_list,
+        "materials": materials_list,
+        "active_statuses": statuses_list,
+        "period_bounds": {
+            "min": f"{po['month'].min().year}-{po['month'].min().month:02d}" if len(po) else None,
+            "max": f"{po['month'].max().year}-{po['month'].max().month:02d}" if len(po) else None,
+        },
+    }
+
+    ids_csv = (supplier_ids or "").strip()
+    if ids_csv:
+        want = {x.strip() for x in ids_csv.split(",") if x.strip()}
+        po = po[po["supplier_id"].astype(str).str.strip().isin(want)]
+    elif supplier_id and str(supplier_id).strip():
+        sid = str(supplier_id).strip()
+        po = po[po["supplier_id"].astype(str).str.strip() == sid]
+
+    if material and str(material).strip():
+        m = str(material).strip()
+        po = po[po["material"].astype(str).str.strip() == m]
+
+    if active_status and str(active_status).strip() and "active_status" in po.columns:
+        po = po[po["active_status"].astype(str).str.strip() == str(active_status).strip()]
+
+    ps = _period_yyyymm(period_start)
+    pe = _period_yyyymm(period_end)
+    period_bounded = ps is not None or pe is not None
+    if ps is not None:
+        po = po[po["month"] >= ps]
+    if pe is not None:
+        po = po[po["month"] <= pe]
+    if ps is None and pe is None and year is not None:
+        po = po[po["arrival_date"].dt.year == int(year)]
+        if month is not None and 1 <= int(month) <= 12:
+            po = po[po["arrival_date"].dt.month == int(month)]
+
+    if po.empty:
+        return {"points": [], "note": "no rows for filters", "filter_meta": filter_meta}
 
     po["delivery_delay_days"] = (po["arrival_date"] - po["po_due_date"]).dt.days
     pq = pd.to_numeric(po["po_quantity"], errors="coerce")
@@ -56,55 +142,100 @@ def _po_operational_monthly_trend(srm_root: Path, *, limit_months: int = 24) -> 
     po["quality_score"] = pd.to_numeric(po.get("quality_score"), errors="coerce")
     po["po_value_num"] = pd.to_numeric(po.get("po_value"), errors="coerce")
 
-    po["month"] = po["arrival_date"].dt.to_period("M")
-    agg_spec: dict[str, tuple[str, Any]] = {
-        "avg_delivery_delay_days": ("delivery_delay_days", "mean"),
-        "avg_quality_score": ("quality_score", "mean"),
-        "avg_fill_rate_pct": ("fill_rate_pct", "mean"),
-        "avg_rejection_rate_pct": ("rejection_rate_pct", "mean"),
-        "po_line_count": ("supplier_id", "count"),
-        "total_po_value": ("po_value_num", "sum"),
-    }
-    if "po_number" in po.columns:
-        agg_spec["po_order_count"] = ("po_number", "nunique")
-    g = po.groupby("month", as_index=False).agg(**agg_spec).sort_values("month")
-    if "po_order_count" not in g.columns:
-        g["po_order_count"] = g["po_line_count"]
-    cap = max(1, min(int(limit_months), 120))
-    if len(g) > cap:
-        g = g.tail(cap)
+    wm = max(1, min(int(window_months), 12))
+    if wm not in (1, 3, 6):
+        wm = 1
 
+    def _row_from_subset(sub: pd.DataFrame) -> dict[str, Any] | None:
+        if sub is None or sub.empty:
+            return None
+        add = sub["delivery_delay_days"]
+        aq = sub["quality_score"]
+        af = sub["fill_rate_pct"]
+        ar = sub["rejection_rate_pct"]
+        pv = sub["po_value_num"]
+        po_nunique = sub["po_number"].nunique() if "po_number" in sub.columns else None
+        line_ct = int(len(sub))
+        ord_ct = int(po_nunique) if po_nunique is not None and pd.notna(po_nunique) else line_ct
+        tval = pv.sum()
+        return {
+            "avg_delivery_delay_days": round(float(add.mean()), 3) if add.notna().any() else None,
+            "avg_quality_score": round(float(aq.mean()), 3) if aq.notna().any() else None,
+            "avg_fill_rate_pct": round(float(af.mean()), 3) if af.notna().any() else None,
+            "avg_rejection_rate_pct": round(float(ar.mean()), 3) if ar.notna().any() else None,
+            "po_line_count": line_ct,
+            "po_order_count": ord_ct,
+            "total_po_value": round(float(tval), 2) if pd.notna(tval) else None,
+        }
+
+    cap = max(1, min(int(limit_months), 120))
     points: list[dict[str, Any]] = []
-    for _, row in g.iterrows():
-        m = row["month"]
-        period = f"{m.year}-{m.month:02d}" if hasattr(m, "year") else str(m)
-        points.append(
-            {
-                "period": period,
-                "avg_delivery_delay_days": round(float(row["avg_delivery_delay_days"]), 3)
-                if pd.notna(row["avg_delivery_delay_days"])
-                else None,
-                "avg_quality_score": round(float(row["avg_quality_score"]), 3)
-                if pd.notna(row["avg_quality_score"])
-                else None,
-                "avg_fill_rate_pct": round(float(row["avg_fill_rate_pct"]), 3)
-                if pd.notna(row["avg_fill_rate_pct"])
-                else None,
-                "avg_rejection_rate_pct": round(float(row["avg_rejection_rate_pct"]), 3)
-                if pd.notna(row["avg_rejection_rate_pct"])
-                else None,
-                "po_line_count": int(row["po_line_count"]),
-                "po_order_count": int(row["po_order_count"]),
-                "total_po_value": round(float(row["total_po_value"]), 2)
-                if pd.notna(row.get("total_po_value"))
-                else None,
-            }
-        )
+
+    if wm == 1:
+        agg_spec: dict[str, tuple[str, Any]] = {
+            "avg_delivery_delay_days": ("delivery_delay_days", "mean"),
+            "avg_quality_score": ("quality_score", "mean"),
+            "avg_fill_rate_pct": ("fill_rate_pct", "mean"),
+            "avg_rejection_rate_pct": ("rejection_rate_pct", "mean"),
+            "po_line_count": ("supplier_id", "count"),
+            "total_po_value": ("po_value_num", "sum"),
+        }
+        if "po_number" in po.columns:
+            agg_spec["po_order_count"] = ("po_number", "nunique")
+        g = po.groupby("month", as_index=False).agg(**agg_spec).sort_values("month")
+        if "po_order_count" not in g.columns:
+            g["po_order_count"] = g["po_line_count"]
+        if len(g) > cap and not period_bounded:
+            g = g.tail(cap)
+        for _, row in g.iterrows():
+            m = row["month"]
+            period = f"{m.year}-{m.month:02d}" if hasattr(m, "year") else str(m)
+            points.append(
+                {
+                    "period": period,
+                    "avg_delivery_delay_days": round(float(row["avg_delivery_delay_days"]), 3)
+                    if pd.notna(row["avg_delivery_delay_days"])
+                    else None,
+                    "avg_quality_score": round(float(row["avg_quality_score"]), 3)
+                    if pd.notna(row["avg_quality_score"])
+                    else None,
+                    "avg_fill_rate_pct": round(float(row["avg_fill_rate_pct"]), 3)
+                    if pd.notna(row["avg_fill_rate_pct"])
+                    else None,
+                    "avg_rejection_rate_pct": round(float(row["avg_rejection_rate_pct"]), 3)
+                    if pd.notna(row["avg_rejection_rate_pct"])
+                    else None,
+                    "po_line_count": int(row["po_line_count"]),
+                    "po_order_count": int(row["po_order_count"]),
+                    "total_po_value": round(float(row["total_po_value"]), 2)
+                    if pd.notna(row.get("total_po_value"))
+                    else None,
+                }
+            )
+        bucket = "calendar_month_of_arrival_date"
+    else:
+        months_sorted = sorted(po["month"].dropna().unique().tolist())
+        raw_points: list[dict[str, Any]] = []
+        for end_idx in range(len(months_sorted)):
+            start_idx = max(0, end_idx - (wm - 1))
+            chunk = months_sorted[start_idx : end_idx + 1]
+            sub = po[po["month"].isin(chunk)]
+            built = _row_from_subset(sub)
+            if not built:
+                continue
+            end_m = months_sorted[end_idx]
+            period = f"{end_m.year}-{end_m.month:02d}"
+            raw_points.append({"period": period, **built})
+        if len(raw_points) > cap and not period_bounded:
+            raw_points = raw_points[-cap:]
+        points = raw_points
+        bucket = f"rolling_{wm}_month_window"
 
     return {
         "points": points,
-        "source_file": str(po_path),
-        "bucket": "calendar_month_of_arrival_date",
+        "window_months": wm,
+        "bucket": bucket,
+        "filter_meta": filter_meta,
     }
 
 
@@ -237,7 +368,15 @@ def run_query(
         }
 
     if name == "alert_statistics":
-        return srm_store.alert_statistics(srm_root)
+        stats = srm_store.alert_statistics(srm_root)
+        try:
+            ov = get_overview()
+        except Exception:
+            ov = {}
+        rows = ov.get("suppliers") or []
+        crit_n = sum(1 for r in rows if str(r.get("overall_risk_level") or "").upper() == "CRITICAL")
+        stats["overall_critical_supplier_count"] = int(crit_n)
+        return stats
 
     if name == "combined_auto_alerts_and_critical_alternates":
         ov = get_overview()
@@ -250,7 +389,9 @@ def run_query(
             "critical_supplier_count": len(critical_ids),
             "supplier_ids": critical_ids[:20],
         }
-        return {"alerts": srm_store.alert_statistics(srm_root), "critical_alternate_pool": pool}
+        alerts = srm_store.alert_statistics(srm_root)
+        alerts["overall_critical_supplier_count"] = len(critical_ids)
+        return {"alerts": alerts, "critical_alternate_pool": pool}
 
     if name == "snapshot_portfolio_trend":
         lim = int(params.get("limit_points") or 90)
@@ -258,7 +399,28 @@ def run_query(
 
     if name == "po_operational_monthly_trend":
         lim = int(params.get("limit_months") or 24)
-        return _po_operational_monthly_trend(srm_root, limit_months=lim)
+        wm = int(params.get("window_months") or 1)
+        p = params or {}
+
+        def _str_or_none(v: Any) -> str | None:
+            if v is None:
+                return None
+            s = str(v).strip()
+            return s if s else None
+
+        return _po_operational_monthly_trend(
+            srm_root,
+            limit_months=lim,
+            window_months=wm,
+            period_start=_str_or_none(p.get("period_start")),
+            period_end=_str_or_none(p.get("period_end")),
+            year=_optional_int(p.get("year")),
+            month=_optional_int(p.get("month")),
+            supplier_id=_str_or_none(p.get("supplier_id")),
+            supplier_ids=_str_or_none(p.get("supplier_ids")),
+            material=_str_or_none(p.get("material")),
+            active_status=_str_or_none(p.get("active_status")),
+        )
 
     if name == "snapshot_daily_trend":
         lim = int(params.get("limit_days") or 365)
@@ -584,10 +746,12 @@ def run_query(
                 overview_by_id=by_id,
             )
         else:
-            raw = engine.get_alternate_suppliers(sid, material_code=mc, limit=min(lim, 200))
+            raw = engine.get_alternate_suppliers_with_fallback(sid, material_code=mc, limit=min(lim, 200))
             alts = raw.get("alternates") or []
             focal_row = by_id.get(sid)
-            pref = srm_store.preferred_alternate_ids_for_focal(srm_root, sid, limit=80)
+            pref = srm_store.preferred_alternate_ids_for_focal(
+                srm_root, sid, limit=80, material_code=mc
+            )
             ranked = alternate_ranking.rank_alternates(
                 srm_root,
                 sid,

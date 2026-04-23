@@ -47,8 +47,13 @@ def test_chat_analytics_alerts_and_alternates_combined(client):
     j = r.get_json()
     assert j.get("query") == "combined_auto_alerts_and_critical_alternates"
     body = j.get("summary_text") or ""
-    assert "AUTO" in body
-    assert "alternate" in body.lower() or "CRITICAL" in body or "supplier" in body.lower()
+    res = j.get("result") or {}
+    assert "Critical suppliers" in body
+    pool = res.get("critical_alternate_pool") or {}
+    assert int(pool.get("critical_supplier_count") or 0) >= 0
+    alerts = res.get("alerts") or {}
+    assert "overall_critical_supplier_count" in alerts
+    assert int(alerts.get("overall_critical_supplier_count") or 0) == int(pool.get("critical_supplier_count") or 0)
 
 
 def test_chat_analytics_disaster_alert_geo_subscore(client):

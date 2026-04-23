@@ -26,7 +26,7 @@ export default function AppSidebar({
     <aside
       className={[
         'z-40 flex w-[min(18rem,88vw)] max-w-72 shrink-0 flex-col bg-[#0b1220] text-white',
-        'border-r border-slate-900/80',
+        'border-r border-slate-900/80 overflow-hidden',
         'fixed inset-y-0 left-0 h-[100dvh] min-h-0 lg:static lg:h-auto lg:max-w-none lg:w-[260px] lg:translate-x-0',
         'transition-transform duration-200 ease-out motion-reduce:transition-none',
         mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full lg:translate-x-0',
@@ -34,11 +34,9 @@ export default function AppSidebar({
     >
       <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-6">
         <div className="flex min-w-0 flex-col gap-2">
-          <img
-            src="/ntt-data-logo.png"
-            alt="NTT DATA"
-            className="h-[3.25rem] w-auto max-w-[min(100%,13.5rem)] object-contain object-left sm:h-14"
-          />
+          <span className="block text-center text-[13px] font-semibold uppercase tracking-[0.14em] text-sky-100 lg:text-left">
+            NTT DATA
+          </span>
           <p className="text-xs font-semibold uppercase tracking-[0.12em] text-slate-400 pl-0.5 sm:text-[0.8125rem]">
             Supply risk management
           </p>

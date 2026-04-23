@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-04-13T14:48:52.115258+00:00",
+  "generated_at_utc": "2026-04-22T17:34:26.667550+00:00",
   "schema_version": "1.0",
   "data_sources": {
     "static": [
@@ -36,32 +36,33 @@
   },
   "risk_distribution": {
     "performance": {
-      "MEDIUM": 94,
-      "LOW": 48,
-      "HIGH": 30,
-      "CRITICAL": 1
+      "MEDIUM": 70,
+      "HIGH": 46,
+      "LOW": 35,
+      "CRITICAL": 22
     },
     "financial": {
-      "MEDIUM": 103,
-      "LOW": 51,
-      "HIGH": 17,
-      "CRITICAL": 2
+      "HIGH": 93,
+      "CRITICAL": 74,
+      "MEDIUM": 4,
+      "LOW": 2
     },
     "geopolitical": {
-      "MEDIUM": 111,
-      "LOW": 62
+      "MEDIUM": 85,
+      "LOW": 63,
+      "HIGH": 25
     },
     "dependency": {
-      "MEDIUM": 85,
-      "LOW": 43,
-      "HIGH": 34,
-      "CRITICAL": 11
+      "CRITICAL": 96,
+      "MEDIUM": 26,
+      "HIGH": 26,
+      "LOW": 25
     },
     "overall": {
-      "MEDIUM": 120,
-      "LOW": 37,
-      "HIGH": 10,
-      "CRITICAL": 6
+      "MEDIUM": 73,
+      "CRITICAL": 54,
+      "HIGH": 43,
+      "LOW": 3
     }
   },
   "outputs": {

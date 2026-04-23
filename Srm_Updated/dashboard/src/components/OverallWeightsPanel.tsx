@@ -41,6 +41,11 @@ export default function OverallWeightsPanel({ methodologyOverall }: { methodolog
 
   return (
     <div className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
+      <p className="mb-3 text-xs leading-relaxed text-slate-600">
+        Overall risk is built from four pillars, each with a target share of the total. When a pillar has no score for a
+        supplier, that share is redistributed across the pillars that do have data so you still get one comparable
+        number.
+      </p>
       <h4 className="text-sm font-bold text-[#0a1a3a] mb-3">Four pillars — weights in overall risk</h4>
       <div className="space-y-2">
         {pillars.map((p) => (

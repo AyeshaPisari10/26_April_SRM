@@ -1,6 +1,6 @@
 {
   "_description": "Maps each supplier to a REAL publicly traded proxy company in the SAME domain and region. All financial data fetched live from yfinance. Zero hardcoded financial values.",
-  "finnhub_api_key": "d7b5r81r01ql9e4led00d7b5r81r01ql9e4led0g",
+  "finnhub_api_key": "",
 
   "direct_overrides": {
     "_note": "These are actual parent companies or the listed entity itself — not proxies.",

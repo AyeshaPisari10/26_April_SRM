@@ -40,6 +40,12 @@ def main() -> None:
     )
     args = parser.parse_args()
     srm_root = args.srm_root.resolve()
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(srm_root / ".env")
+    except ImportError:
+        pass
     if str(srm_root) not in sys.path:
         sys.path.insert(0, str(srm_root))
 

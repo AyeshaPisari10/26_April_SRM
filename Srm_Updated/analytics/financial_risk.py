@@ -31,9 +31,6 @@ from analytics import ssl_compat
 
 logger = logging.getLogger(__name__)
 
-# Fallback key for batch-mode parity with risk_api live mode.
-DEFAULT_FINNHUB_API_KEY = "d7b5r81r01ql9e4led00d7b5r81r01ql9e4led0g"
-
 try:
     import yfinance as yf
     HAS_YFINANCE = True
@@ -317,7 +314,6 @@ def calculate_financial_risk(
         (finnhub_api_key or "").strip()
         or os.environ.get("FINNHUB_API_KEY", "").strip()
         or str(proxy_cfg.get("finnhub_api_key", "")).strip()
-        or DEFAULT_FINNHUB_API_KEY
     )
     if api_key:
         logger.info("Finnhub API key detected — will fetch company news")

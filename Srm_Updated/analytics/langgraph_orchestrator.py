@@ -96,8 +96,11 @@ def _load_methodology_blob(srm_root: Path) -> str:
                 "Each source yields a 0–100 sub-score; pillar score = weighted sum; pillar level from bands."
             ),
             "sub_kpis": {
-                "news_sentiment_risk": "Headline/body keyword hits for war, conflict, sanctions, unrest (weight in GEO_WEIGHTS).",
-                "disaster_alert_risk": "Active GDACS events intersecting supplier country footprint.",
+                "news_sentiment_risk": "Headline/body keyword hits for war, conflict, sanctions, unrest. "
+                "When RSS returns ~0, news_sentiment_risk is floored using the same structural country prior as the pillar blend "
+                "(scaled caps) so sub-KPI bars are not flatlines; real keyword hits are left unchanged.",
+                "disaster_alert_risk": "Active GDACS events intersecting supplier country footprint. "
+                "When GDACS is ~0, disaster_alert_risk is floored from the structural prior the same way.",
                 "earthquake_risk": "USGS seismicity near country bounding box.",
                 "weather_severity_risk": "Forecast-based severe-weather disruption signal.",
             },
@@ -121,12 +124,17 @@ def _load_methodology_blob(srm_root: Path) -> str:
             "overall": "Portfolio-facing composite of pillar scores per engine configuration (see overview row overall_* fields).",
         },
         "alerts": (
-            "The dashboard Alerts rail loads GET /api/alerts?status=open&severity=critical (open CRITICAL, "
-            "AUTO and MANUAL). Chat 'how many alerts' reports that rail total plus AUTO/MANUAL split and "
-            "open AUTO (any severity) for operations context."
+            "Critical Alerts KPI and structured chat use suppliers at **overall CRITICAL** on the composite model "
+            "(one rail row per supplier; rule-based SQLite alert when present, else placeholder)."
         ),
     }
     parts["alternate_sourcing_pipeline"] = {
+        "discovery_and_limits": (
+            "Overlap candidates are gathered from a wide BOM-ranked pool (env SRM_ALT_DISCOVERY_POOL, default 250, hard cap 500). "
+            "The API returns at most the client `limit` (dashboard alternates panel requests up to 200). "
+            "SRM_ALT_MIN_COUNT (default 2) is only a floor: when overlap plus the normal overall-risk cap would return fewer rows, "
+            "the engine adds relaxed portfolio supplements until that minimum — it is not a maximum."
+        ),
         "batch_rank_score": (
             "0–1 score from alternate_rank_weights: blends inverted overall risk, shared material coverage vs peers, "
             "country diversification vs focal, inverted dependency and operational risk (see notes in JSON)."
@@ -325,7 +333,10 @@ def general_llm_node(state: ChatState) -> ChatState:
     context = _build_portfolio_context(get_overview, srm_root)
     system = (
         "You are a supply-chain risk analytics assistant. Answer the user's question using ONLY the portfolio "
-        "and alert context below. Be specific, cite supplier IDs and scores. If the data doesn't contain the answer, say so.\n\n"
+        "and alert context below. Be specific, cite supplier IDs and scores. If the data doesn't contain the answer, say so.\n"
+        "Alert policy: the shipped workflow aligns alert counts with **overall CRITICAL** suppliers. Do not invent "
+        "'any severity' totals or AUTO/MANUAL splits; if alert counts are unclear from context, say to use structured "
+        "analytics for alert_statistics.\n\n"
         f"--- CONTEXT ---\n{context}\n--- END ---"
     )
     try:
@@ -424,7 +435,7 @@ def _build_portfolio_context(
                 exclude_alert_types=["MANUAL"],
             )
             lines.append(
-                "Open CRITICAL AUTO alerts (supplier_id): "
+                "Open CRITICAL rule-based alerts sample (supplier_id, not exhaustive): "
                 + ", ".join(str(a.get("supplier_id") or "") for a in alerts if a.get("supplier_id"))[:3500]
             )
         except Exception:
@@ -533,6 +544,8 @@ Given a focal supplier and its ranked alternates (batch + live risk where provid
 }
 
 Rules:
+- CRITICAL: The at-risk supplier is only focal_supplier_id in the payload. Each object in alternates[] is a candidate backup — never label a candidate as "the focal supplier" or swap candidate vs focal roles in prose.
+- When alternate_discovery_tier or similar_material_code_count is present on a candidate, state if fit is by material class or geography (not necessarily identical SKUs) before recommending action.
 - Use ONLY facts from the provided JSON. Never invent supplier IDs, scores, or countries.
 - If focal_alerts is non-empty, you may reference severity/titles briefly inside per-alternate rationale where relevant — do not invent alert bodies.
 - Quantify risk deltas when scores are present (e.g. "~12–13 points lower overall risk").
@@ -558,83 +571,243 @@ Rules:
 """
 
 
+def _payload_alternate_row(a: dict[str, Any]) -> dict[str, Any]:
+    sid = str(a.get("supplier_id") or "")
+    lr = a.get("live_risk") if isinstance(a.get("live_risk"), dict) else {}
+    fin_n = lr.get("financial") if isinstance(lr.get("financial"), dict) else {}
+    geo_n = lr.get("geopolitical") if isinstance(lr.get("geopolitical"), dict) else {}
+    return {
+        "supplier_id": sid,
+        "supplier_name": a.get("supplier_name", ""),
+        "pipeline_final_score": a.get("pipeline_final_score"),
+        "rank_score": a.get("rank_score"),
+        "shared_materials": a.get("shared_material_count"),
+        "similar_material_code_count": a.get("similar_material_code_count"),
+        "alternate_discovery_tier": a.get("alternate_discovery_tier"),
+        "batch_overall_risk": a.get("batch_overall_risk_score"),
+        "batch_financial_risk": a.get("financial_risk_score"),
+        "batch_geopolitical_risk": a.get("geopolitical_risk_score"),
+        "live_overall_risk": lr.get("overall_risk_score"),
+        "live_financial_risk": fin_n.get("financial_risk_score"),
+        "live_geopolitical_risk": geo_n.get("geopolitical_risk_score"),
+        "country": a.get("country", ""),
+    }
+
+
+def _merge_llm_narrative(
+    heuristic: dict[str, Any],
+    v: dict[str, Any],
+    alt_row: dict[str, Any],
+    focal_score: Any,
+) -> dict[str, Any]:
+    """Prefer non-empty LLM strings/lists; keep heuristic for missing LLM fields."""
+    out = dict(heuristic)
+    rec = str(v.get("recommendation") or "").strip()
+    if len(rec) >= 24:
+        out["recommendation"] = rec[:2200]
+    biz = str(v.get("business_impact") or "").strip()
+    if len(biz) >= 24:
+        out["business_impact"] = biz[:2200]
+    prod = str(v.get("production_impact") or "").strip()
+    if len(prod) >= 24:
+        out["production_impact"] = prod[:2800]
+    sa_raw = v.get("suggested_actions") or []
+    if isinstance(sa_raw, list):
+        sa = [str(x).strip() for x in sa_raw if str(x).strip()][:5]
+        if len(sa) >= 2:
+            out["suggested_actions"] = [s[:400] for s in sa]
+    cr = str(v.get("confidence_rationale") or "").strip()
+    if len(cr) >= 12:
+        out["confidence_rationale"] = cr[:500]
+    conf_llm = v.get("confidence_0_100")
+    try:
+        if conf_llm is not None:
+            conf_i = int(conf_llm)
+        else:
+            conf_i = int(out["confidence_0_100"])
+    except (TypeError, ValueError):
+        conf_i = heuristic_alternate_confidence_0_100(focal_score, alt_row)
+    out["confidence_0_100"] = max(0, min(100, conf_i))
+    return out
+
+
+def _alternate_narrative_entry_heuristic(
+    focal_id: str,
+    focal_data: dict[str, Any],
+    a: dict[str, Any],
+    focal_alerts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """One alternate: all four narrative blocks (used as baseline and when LLM is off)."""
+    sid = str(a.get("supplier_id") or "")
+    shared = int(a.get("shared_material_count") or 0)
+    tier = str(a.get("alternate_discovery_tier") or "").strip()
+    sim_n = a.get("similar_material_code_count")
+    focal_score = focal_data.get("overall_risk_score")
+    alt_score = (a.get("live_risk") or {}).get("overall_risk_score") if isinstance(a.get("live_risk"), dict) else None
+    if alt_score is None:
+        alt_score = a.get("batch_overall_risk_score")
+
+    d_val: float | None = None
+    if focal_score is not None and alt_score is not None:
+        d_val = float(focal_score) - float(alt_score)
+    delta_text = ""
+    if d_val is not None:
+        delta_text = (
+            f"Versus focal {focal_id}, this alternate {'lowers' if d_val > 0 else 'raises'} overall risk by "
+            f"about {abs(d_val):.1f} points"
+        )
+        if d_val > 0:
+            delta_text += " — a meaningful shift for portfolio resilience if the relationship is qualified."
+
+    fit_line = ""
+    if tier == "similar_material_class":
+        fit_line = (
+            f"Suggested as a same–material-class candidate (related codes in data: {sim_n if sim_n is not None else 'several'}) — "
+            "not automatically the same SKU as the focal; validate specifications."
+        )
+    elif tier in ("same_country", "same_vendor_mco", "same_macro_region"):
+        fit_line = (
+            f"Surfaced by proximity ({tier.replace('_', ' ')}) with limited or no exact material-code overlap in this extract — "
+            "treat as geographic or commercial discovery until technical fit is proven."
+        )
+    elif shared > 0:
+        fit_line = f"Shares {shared} material code(s) with focal {focal_id} in the supplier–material bridge."
+    else:
+        fit_line = (
+            "No exact shared material codes in the current dataset for this pair; still listed from pipeline rules — "
+            "confirm BOM overlap before relying on the match."
+        )
+
+    actions: list[str] = []
+    if tier == "similar_material_class":
+        actions.append(
+            "Engineering & quality: compare material datasheets and approved vendor lists for the same class; "
+            "run equivalence studies where grades differ (30–60 days)."
+        )
+    if shared >= 2:
+        actions.append(
+            f"Procurement & quality: run a joint qualification plan on all {shared} shared materials within 45 days, "
+            "including sample lots and dimensional/layout checks against current approved specs."
+        )
+    else:
+        actions.append(
+            "Procurement & engineering: confirm material-grade equivalence and document any process differences "
+            "before committing volume; schedule a pilot lot with clear acceptance criteria within 30 days."
+        )
+    actions.append(
+        "Supply chain & planning: align master data (lead times, MOQ, shelf life) and run a constrained plan "
+        "simulation so MRP reflects realistic ramp and safety stock during dual sourcing."
+    )
+    actions.append(
+        "Commercial: negotiate a framework that preserves flexibility (volume bands, exit clauses) while the "
+        "alternate proves repeatability over two to three replenishment cycles."
+    )
+    if focal_alerts:
+        actions.append(
+            "Risk & leadership: align with open focal alerts (severity/title in dashboard) before shifting volume; "
+            "document decision rationale for audit."
+        )
+
+    if tier in ("same_country", "same_vendor_mco", "same_macro_region") and shared == 0:
+        prod = (
+            f"If {sid} is selected, assume a longer qualification path than a pure material twin: validate logistics lanes, "
+            "import/regulatory fit, and whether tooling and quality systems can meet your routings. "
+            "Use buffer stock on critical SKUs during parallel qualification; avoid hard cutover until PPAP-style evidence exists."
+        )
+    else:
+        prod = (
+            f"If {sid} is selected after qualification, production planning should expect a controlled ramp rather than "
+            f"an immediate full cutover. Shared materials ({shared} code overlap where applicable) typically "
+            "shorten technical risk because routings and incoming inspection can often mirror the incumbent, but "
+            "tooling offsets, batch release discipline, and first-article approval still apply. "
+            "Until qualification closes, assume buffer inventory or split releases on critical SKUs to avoid a single "
+            "point of failure. After approval, dual-sourcing can smooth shock absorption; a hard switch increases "
+            "execution risk unless capacity and quality cadence are proven in parallel."
+        )
+
+    conf = heuristic_alternate_confidence_0_100(focal_score, a)
+
+    rec = (
+        f"Why consider {sid} vs focal {focal_id}: {fit_line} "
+        f"{delta_text or 'Risk comparison uses batch or live overall scores when available.'} "
+        "Treat as a structured candidate for qualification — not an automatic substitute until evidence matches your gates."
+    )
+    biz = (
+        f"Business impact: diversifying away from sole reliance on {focal_id} improves continuity and can strengthen "
+        f"negotiating position if {sid} is qualified. {delta_text + ' ' if delta_text else ''}"
+        "Trade-offs include qualification cost and time versus reduced concentration and option value on volume."
+    )
+
+    return {
+        "recommendation": rec,
+        "business_impact": biz,
+        "production_impact": prod,
+        "suggested_actions": actions[:5],
+        "confidence_0_100": conf,
+        "confidence_rationale": (
+            "Baseline narrative from structured rules (shared materials, discovery tier, pipeline scores). "
+            "When the alternates API runs successfully, Azure OpenAI can replace or refine this text per supplier. "
+            f"{'Alerts on file for focal — review before action.' if focal_alerts else ''}"
+        ).strip(),
+    }
+
+
 def synthesize_alternate_narrative(
     focal_id: str,
     focal_data: dict[str, Any],
     alternates: list[dict[str, Any]],
     focal_alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Generate rich narratives for alternate suppliers using the LLM synthesizer."""
+    """Full narratives for every alternate: heuristic baseline, then LLM merge in batches (when configured)."""
+    cleaned: dict[str, dict[str, Any]] = {}
+    for a in alternates:
+        sid = str(a.get("supplier_id") or "").strip()
+        if not sid:
+            continue
+        cleaned[sid] = _alternate_narrative_entry_heuristic(focal_id, focal_data, a, focal_alerts)
+
     if not azure_llm.llm_configured():
-        return _fallback_alternate_narrative(focal_id, focal_data, alternates, focal_alerts)
+        return {"overview": "", "alternates": cleaned, "source": "deterministic"}
 
-    payload: dict[str, Any] = {
-        "focal_supplier_id": focal_id,
-        "focal_overall_risk": focal_data.get("overall_risk_score"),
-        "focal_risk_level": focal_data.get("overall_risk_level"),
-        "focal_country": focal_data.get("country"),
-        "focal_financial_risk_score": focal_data.get("financial_risk_score"),
-        "focal_geopolitical_risk_score": focal_data.get("geopolitical_risk_score"),
-        "focal_alerts": focal_alerts or [],
-        "alternates": [],
-    }
-    for a in alternates[:10]:
-        sid = str(a.get("supplier_id") or "")
-        lr = a.get("live_risk") if isinstance(a.get("live_risk"), dict) else {}
-        fin_n = lr.get("financial") if isinstance(lr.get("financial"), dict) else {}
-        geo_n = lr.get("geopolitical") if isinstance(lr.get("geopolitical"), dict) else {}
-        payload["alternates"].append({
-            "supplier_id": sid,
-            "supplier_name": a.get("supplier_name", ""),
-            "pipeline_final_score": a.get("pipeline_final_score"),
-            "rank_score": a.get("rank_score"),
-            "shared_materials": a.get("shared_material_count"),
-            "batch_overall_risk": a.get("batch_overall_risk_score"),
-            "batch_financial_risk": a.get("financial_risk_score"),
-            "batch_geopolitical_risk": a.get("geopolitical_risk_score"),
-            "live_overall_risk": lr.get("overall_risk_score"),
-            "live_financial_risk": fin_n.get("financial_risk_score"),
-            "live_geopolitical_risk": geo_n.get("geopolitical_risk_score"),
-            "country": a.get("country", ""),
-        })
-
-    try:
-        result = azure_llm._chat_json(
-            [
-                {"role": "system", "content": _SYNTH_SYSTEM_ALTERNATES},
-                {"role": "user", "content": json.dumps(payload, default=str)[:12000]},
-            ],
-            temperature=0.3,
-        )
-        alt_narratives = result.get("alternates", {})
-        if not isinstance(alt_narratives, dict):
-            alt_narratives = {}
-
-        cleaned: dict[str, dict[str, Any]] = {}
-        for k, v in alt_narratives.items():
-            if isinstance(v, dict):
-                sid_key = str(k)
+    focal_score = focal_data.get("overall_risk_score")
+    chunk_size = 8
+    source = "deterministic"
+    for i in range(0, len(alternates), chunk_size):
+        chunk = alternates[i : i + chunk_size]
+        payload: dict[str, Any] = {
+            "focal_supplier_id": focal_id,
+            "focal_overall_risk": focal_data.get("overall_risk_score"),
+            "focal_risk_level": focal_data.get("overall_risk_level"),
+            "focal_country": focal_data.get("country"),
+            "focal_financial_risk_score": focal_data.get("financial_risk_score"),
+            "focal_geopolitical_risk_score": focal_data.get("geopolitical_risk_score"),
+            "focal_alerts": focal_alerts or [],
+            "alternates": [_payload_alternate_row(a) for a in chunk],
+        }
+        try:
+            result = azure_llm._chat_json(
+                [
+                    {"role": "system", "content": _SYNTH_SYSTEM_ALTERNATES},
+                    {"role": "user", "content": json.dumps(payload, default=str)[:12000]},
+                ],
+                temperature=0.3,
+            )
+            alt_narratives = result.get("alternates", {})
+            if not isinstance(alt_narratives, dict):
+                continue
+            source = "llm_enriched"
+            for k, v in alt_narratives.items():
+                if not isinstance(v, dict):
+                    continue
+                sid_key = str(k).strip()
+                if not sid_key or sid_key not in cleaned:
+                    continue
                 alt_row = next((x for x in alternates if str(x.get("supplier_id")) == sid_key), {})
-                conf_llm = v.get("confidence_0_100")
-                try:
-                    conf_i = int(conf_llm) if conf_llm is not None else heuristic_alternate_confidence_0_100(
-                        focal_data.get("overall_risk_score"), alt_row,
-                    )
-                except (TypeError, ValueError):
-                    conf_i = heuristic_alternate_confidence_0_100(focal_data.get("overall_risk_score"), alt_row)
-                conf_i = max(0, min(100, conf_i))
-                cleaned[sid_key] = {
-                    "recommendation": str(v.get("recommendation", ""))[:2200],
-                    "business_impact": str(v.get("business_impact", ""))[:2200],
-                    "production_impact": str(v.get("production_impact", ""))[:2800],
-                    "suggested_actions": [str(a)[:400] for a in (v.get("suggested_actions") or [])[:5]],
-                    "confidence_0_100": conf_i,
-                    "confidence_rationale": str(v.get("confidence_rationale", ""))[:500],
-                }
-        return {"overview": "", "alternates": cleaned, "source": "llm_synthesizer"}
-    except Exception as e:
-        logger.exception("Alternate narrative synthesis failed")
-        return _fallback_alternate_narrative(focal_id, focal_data, alternates, focal_alerts)
+                cleaned[sid_key] = _merge_llm_narrative(cleaned[sid_key], v, alt_row, focal_score)
+        except Exception:
+            logger.exception("Alternate narrative synthesis failed for chunk starting at %s", i)
+
+    return {"overview": "", "alternates": cleaned, "source": source}
 
 
 def _fallback_alternate_narrative(
@@ -643,85 +816,13 @@ def _fallback_alternate_narrative(
     alternates: list[dict[str, Any]],
     focal_alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Deterministic fallback when LLM is unavailable."""
-    focal_score = focal_data.get("overall_risk_score")
+    """Deterministic only (no LLM) — full list."""
     cleaned: dict[str, dict[str, Any]] = {}
-    for a in alternates[:10]:
-        sid = str(a.get("supplier_id") or "")
-        shared = a.get("shared_material_count") or 0
-        alt_score = (a.get("live_risk") or {}).get("overall_risk_score") if isinstance(a.get("live_risk"), dict) else None
-        if alt_score is None:
-            alt_score = a.get("batch_overall_risk_score")
-
-        d_val: float | None = None
-        if focal_score is not None and alt_score is not None:
-            d_val = float(focal_score) - float(alt_score)
-        delta_text = ""
-        if d_val is not None:
-            delta_text = (
-                f"Versus focal {focal_id}, this alternate {'lowers' if d_val > 0 else 'raises'} overall risk by "
-                f"about {abs(d_val):.1f} points"
-            )
-            if d_val > 0:
-                delta_text += " — a meaningful shift for portfolio resilience if the relationship is qualified."
-
-        actions = []
-        if shared >= 2:
-            actions.append(
-                f"Procurement & quality: run a joint qualification plan on all {shared} shared materials within 45 days, "
-                f"including sample lots and dimensional/layout checks against current approved specs."
-            )
-        else:
-            actions.append(
-                "Procurement & engineering: confirm material-grade equivalence and document any process differences "
-                "before committing volume; schedule a pilot lot with clear acceptance criteria within 30 days."
-            )
-        actions.append(
-            "Supply chain & planning: align master data (lead times, MOQ, shelf life) and run a constrained plan "
-            "simulation so MRP reflects realistic ramp and safety stock during dual sourcing."
-        )
-        actions.append(
-            "Commercial: negotiate a framework that preserves flexibility (volume bands, exit clauses) while the "
-            "alternate proves repeatability over two to three replenishment cycles."
-        )
-
-        prod = (
-            f"If {sid} is selected after qualification, production planning should expect a controlled ramp rather than "
-            f"an immediate full cutover. Shared materials ({shared} overlap with the focal bill of materials) typically "
-            f"shorten technical risk because routings and incoming inspection can often mirror the incumbent, but "
-            f"tooling offsets, batch release discipline, and first-article approval still apply. "
-            f"Until qualification closes, assume buffer inventory or split releases on critical SKUs to avoid a single "
-            f"point of failure. After approval, dual-sourcing can smooth shock absorption; a hard switch increases "
-            f"execution risk unless capacity and quality cadence are proven in parallel."
-        )
-        conf = heuristic_alternate_confidence_0_100(focal_score, a)
-
-        rec = (
-            f"{sid} ranks in the alternate list for focal {focal_id} based on shared materials and pipeline scoring. "
-            f"{delta_text or 'Risk comparison uses batch or live overall scores when available.'} "
-            f"Treat this as a structured candidate for deeper qualification — not an automatic substitute until "
-            f"quality and delivery evidence match your program gates."
-        )
-        biz = (
-            f"From a business standpoint, adding a qualified second source diversifies exposure tied to {focal_id} "
-            f"and gives category managers negotiating leverage and continuity options. "
-            f"{delta_text + ' ' if delta_text else ''}"
-            f"The main business trade-off is the one-time cost and cycle time of qualification versus the recurring "
-            f"benefit of reduced concentration risk."
-        )
-
-        cleaned[sid] = {
-            "recommendation": rec,
-            "business_impact": biz,
-            "production_impact": prod,
-            "suggested_actions": actions,
-            "confidence_0_100": conf,
-            "confidence_rationale": (
-                f"Heuristic confidence reflects {shared} shared material(s), pipeline rank blend, and "
-                f"{'risk delta vs focal when scores exist' if focal_score is not None and alt_score is not None else 'available risk fields'}."
-            ),
-        }
-
+    for a in alternates:
+        sid = str(a.get("supplier_id") or "").strip()
+        if not sid:
+            continue
+        cleaned[sid] = _alternate_narrative_entry_heuristic(focal_id, focal_data, a, focal_alerts)
     return {"overview": "", "alternates": cleaned, "source": "deterministic"}
 
 

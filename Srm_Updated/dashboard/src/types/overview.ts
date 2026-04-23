@@ -44,6 +44,10 @@ export interface OverviewSummary {
   countries?: string[]
   material_classes?: string[]
   material_subclasses?: string[]
+  /** Rows in supplier_master.csv before UNKNOWN country / invalid vendor_mco drops */
+  suppliers_loaded_from_master_file?: number
+  /** Suppliers removed during RiskEngine cleaning (not repaired) */
+  suppliers_removed_for_data_quality?: number
 }
 
 export interface OverviewResponse {

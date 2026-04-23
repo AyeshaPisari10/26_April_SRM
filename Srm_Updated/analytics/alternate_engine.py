@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from analytics import alternate_ranking, srm_store
+from analytics import alternate_fallback, alternate_ranking, srm_store
 from analytics.risk_api import RiskEngine
 
 logger = logging.getLogger(__name__)
@@ -84,13 +84,14 @@ def evaluate_alternates_full_pipeline(
     mode = (os.environ.get("SRM_ALTERNATE_LIVE_MODE", "TOP_N") or "TOP_N").strip().upper()
     if mode not in ("ALL", "TOP_N"):
         mode = "TOP_N"
-    cap = live_cap
-    if cap is None:
+    live_scope = live_cap
+    if live_scope is None:
         try:
-            cap = int(os.environ.get("SRM_ALT_LIVE_CAP", "12") or 12)
+            live_scope = int(os.environ.get("SRM_ALT_LIVE_CAP", "12") or 12)
         except ValueError:
-            cap = 12
-    cap = max(1, min(cap, 25))
+            live_scope = 12
+    # 0 = skip live get_all_risks pulls (used for fast counts); else clamp 1..25
+    live_scope = max(0, min(int(live_scope), 25))
     bw = batch_weight
     if bw is None:
         try:
@@ -100,7 +101,14 @@ def evaluate_alternates_full_pipeline(
     bw = max(0.0, min(1.0, bw))
     lw = 1.0 - bw
 
-    raw = engine.get_alternate_suppliers(sid, material_code=material_code, limit=min(limit, 200))
+    try:
+        min_count = int(os.environ.get("SRM_ALT_MIN_COUNT", "2") or 2)
+    except ValueError:
+        min_count = 2
+    min_count = max(1, min_count)
+    fetch_lim = max(int(limit), min_count)
+
+    raw = engine.get_alternate_suppliers_with_fallback(sid, material_code=material_code, limit=fetch_lim)
     alts: list[dict[str, Any]] = list(raw.get("alternates") or [])
     materials_considered = list(raw.get("materials_considered") or [])
     discovery_note = raw.get("note")
@@ -117,12 +125,14 @@ def evaluate_alternates_full_pipeline(
             continue
         filtered.append(dict(a))
 
-    preferred = srm_store.preferred_alternate_ids_for_focal(srm_root, sid, limit=80)
+    preferred = srm_store.preferred_alternate_ids_for_focal(
+        srm_root, sid, limit=80, material_code=material_code
+    )
     ranked = alternate_ranking.rank_alternates(
         srm_root, sid, focal_row, filtered, overview_by_id, user_preferred_alternate_ids=preferred
     )
 
-    live_n = len(ranked) if mode == "ALL" else min(cap, len(ranked))
+    live_n = len(ranked) if mode == "ALL" else min(live_scope, len(ranked))
     head, tail = ranked[:live_n], ranked[live_n:]
 
     enriched: list[dict[str, Any]] = []
@@ -163,6 +173,17 @@ def evaluate_alternates_full_pipeline(
             str(x.get("supplier_id") or ""),
         )
     )
+    enriched = alternate_fallback.supplement_pipeline_alternates(
+        engine,
+        sid,
+        material_code,
+        enriched,
+        overview_by_id,
+        min_display=min_count,
+        max_extra=512,
+    )
+    response_cap = max(int(limit), min_count)
+    enriched = enriched[:response_cap]
     for i, row in enumerate(enriched):
         row["pipeline_rank_index"] = i + 1
 
@@ -173,10 +194,12 @@ def evaluate_alternates_full_pipeline(
         "discovery_note": discovery_note,
         "params": {
             "overall_risk_max": max_overall,
-            "live_cap": cap,
+            "live_cap": live_scope,
             "live_mode": mode,
             "batch_weight": bw,
             "live_weight": lw,
+            "min_alternates_floor": min_count,
+            "response_cap": response_cap,
         },
         "counts": {
             "raw_alternates": len(alts),

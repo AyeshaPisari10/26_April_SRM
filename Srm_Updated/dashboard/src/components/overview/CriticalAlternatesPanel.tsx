@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
+import axios from 'axios'
 import AlternateSuppliersTable from './AlternateSuppliersTable'
 import type { AlertRecord } from '../../types/api'
 import type { SupplierRow } from '../../types/overview'
@@ -18,16 +19,6 @@ function scoreNum(row: SupplierRow, field: keyof SupplierRow): number | null {
   return null
 }
 
-function riskBadge(level: string): string {
-  switch (level) {
-    case 'CRITICAL': return 'bg-rose-100 text-rose-800'
-    case 'HIGH': return 'bg-amber-100 text-amber-900'
-    case 'MEDIUM': return 'bg-yellow-100 text-yellow-900'
-    case 'LOW': return 'bg-emerald-100 text-emerald-800'
-    default: return 'bg-slate-100 text-slate-700'
-  }
-}
-
 export default function CriticalAlternatesPanel({
   filteredRows,
   rowById,
@@ -37,7 +28,7 @@ export default function CriticalAlternatesPanel({
   filteredRows: SupplierRow[]
   rowById: Map<string, SupplierRow>
   refreshKey?: number
-  /** Open alerts (AUTO + MANUAL) for matching focal suppliers — passed into alternate AI synthesis */
+  /** Open alert records for matching focal suppliers — passed into alternate AI synthesis */
   openAlertsForPortfolio?: AlertRecord[]
 }) {
   const location = useLocation()
@@ -134,6 +125,36 @@ export default function CriticalAlternatesPanel({
     return m
   }, [openAlertsForPortfolio])
 
+  const focalsKey = useMemo(() => focals.join('\u0001'), [focals])
+  const [altCounts, setAltCounts] = useState<Record<string, number | null>>({})
+
+  useEffect(() => {
+    if (focals.length === 0) return
+    let cancel = false
+    setAltCounts(Object.fromEntries(focals.map((id) => [id, null])))
+    axios
+      .post<{ counts?: Record<string, number> }>(
+        '/api/alternates/counts',
+        { supplier_ids: focals },
+        { timeout: 120_000 },
+      )
+      .then((r) => {
+        if (cancel) return
+        const c = r.data.counts ?? {}
+        setAltCounts(
+          Object.fromEntries(
+            focals.map((id) => [id, typeof c[id] === 'number' && !Number.isNaN(c[id]) ? c[id] : 0]),
+          ),
+        )
+      })
+      .catch(() => {
+        if (!cancel) setAltCounts(Object.fromEntries(focals.map((id) => [id, 0])))
+      })
+    return () => {
+      cancel = true
+    }
+  }, [focalsKey, refreshKey])
+
   if (focals.length === 0) {
     return (
       <div
@@ -161,25 +182,21 @@ export default function CriticalAlternatesPanel({
             {focals.length}
           </span>
         </div>
-        <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
-          <span className="font-semibold text-emerald-800">Accept solution</span> saves your choice to SQLite and nudges future ranking.
-        </p>
       </div>
 
       <div className="max-h-[520px] overflow-y-auto scrollbar-thin">
         <table className="w-full text-left text-sm">
           <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-sm">
             <tr className="border-b border-slate-100 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              <th className="py-2.5 pl-5 pr-2">Focal Supplier</th>
-              <th className="px-2 py-2.5">Risk</th>
-              <th className="px-2 py-2.5">Score</th>
-              <th className="px-2 py-2.5 pr-5">Level</th>
+              <th className="py-2.5 pl-5 pr-2">Focal supplier</th>
+              <th className="px-2 py-2.5">Overall score</th>
+              <th className="px-2 py-2.5">No. alternates</th>
+              <th className="px-2 py-2.5 pr-5 w-10" aria-label="Expand" />
             </tr>
           </thead>
           <tbody>
             {focals.map((fid) => {
               const row = rowById.get(fid)
-              const level = normLevel(row?.overall_risk_level)
               const overall = row ? scoreNum(row, 'overall_risk_score') : null
               const isExpanded = expandedFocal === fid
 
@@ -188,8 +205,8 @@ export default function CriticalAlternatesPanel({
                   key={fid}
                   fid={fid}
                   name={row?.supplier_name}
-                  level={level}
                   score={overall}
+                  altCount={altCounts[fid] ?? null}
                   isExpanded={isExpanded}
                   onToggle={() => setExpandedFocal(isExpanded ? null : fid)}
                   row={row}
@@ -209,8 +226,8 @@ export default function CriticalAlternatesPanel({
 function FocalTableRow({
   fid,
   name,
-  level,
   score,
+  altCount,
   isExpanded,
   onToggle,
   row,
@@ -220,8 +237,8 @@ function FocalTableRow({
 }: {
   fid: string
   name?: string
-  level: string
   score: number | null
+  altCount: number | null
   isExpanded: boolean
   onToggle: () => void
   row: SupplierRow | undefined
@@ -229,8 +246,6 @@ function FocalTableRow({
   refreshKey: number
   focalAlerts: AlertRecord[]
 }) {
-  const badge = riskBadge(level)
-
   return (
     <>
       <tr
@@ -242,11 +257,11 @@ function FocalTableRow({
           <p className="font-mono text-xs font-semibold text-slate-900">{fid}</p>
           {name && <p className="mt-0.5 text-[11px] text-slate-500 leading-tight break-words">{name}</p>}
         </td>
-        <td className="px-2 py-3">
-          <span className={`inline-block rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${badge}`}>{level || '—'}</span>
-        </td>
         <td className="px-2 py-3 text-xs font-semibold tabular-nums text-slate-800">
           {score != null ? score.toFixed(1) : '—'}
+        </td>
+        <td className="px-2 py-3 text-xs font-semibold tabular-nums text-slate-800">
+          {altCount === null ? '…' : altCount}
         </td>
         <td className="px-2 py-3 pr-5">
           <svg

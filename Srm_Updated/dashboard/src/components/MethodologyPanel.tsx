@@ -71,8 +71,8 @@ export default function MethodologyPanel({
 
           {(config as { composite_formula?: string }).composite_formula && (
             <div>
-              <p className="text-xs text-gray-400 uppercase tracking-wider font-semibold mb-1">Composite</p>
-              <p className="text-sm text-gray-600 font-mono text-[11px] break-all">
+              <p className="text-xs text-gray-400 uppercase tracking-wider font-semibold mb-1">How the score is combined</p>
+              <p className="text-sm text-gray-700 leading-relaxed">
                 {(config as { composite_formula?: string }).composite_formula}
               </p>
             </div>

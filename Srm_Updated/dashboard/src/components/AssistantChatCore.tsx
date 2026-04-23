@@ -6,7 +6,7 @@ type ChatRole = 'user' | 'assistant'
 const ASSISTANT_INTRO =
   "Hi — I'm your supply-chain risk assistant.\n\n" +
   'You can ask about:\n\n' +
-  '• **Alerts** — counts match the **open CRITICAL** rail (AUTO + MANUAL), with an AUTO/MANUAL split; open AUTO (any severity) is shown for ops context.\n' +
+  '• **Alerts** — counts match suppliers with **overall CRITICAL** risk (same basis as the dashboard Critical Alerts KPI), not a separate AUTO/MANUAL severity tally.\n' +
   '• **Alternate sourcing** — how many alternates are surfaced for critical suppliers, ranked alternates for a specific supplier ID, and backup or substitute options where the data supports it.\n' +
   '• **Portfolio summary** — total supplier count, averages, and overall level mix (CRITICAL / HIGH / MEDIUM / LOW).\n' +
   '• **Critical suppliers** — lists of suppliers by risk level on a pillar (overall, financial, geopolitical, etc.).\n' +
@@ -31,7 +31,7 @@ const ASSISTANT_INTRO =
 function unsupportedCapabilityReply(): string {
   return (
     "I don't currently have the capability to answer that question.\n\n" +
-    'This assistant is limited to structured topics such as open CRITICAL alert counts (rail-aligned), alternate sourcing for critical suppliers or by country (then pick a focal V###), portfolio summaries, pillar-level counts, critical-supplier lists, pillar methodology (weights, formulas, bands from config) when Azure is configured, spend-at-risk style metrics, and supported risk-trend views. ' +
+    'This assistant is limited to structured topics such as critical-supplier counts aligned with overall CRITICAL risk (dashboard KPI), alternate sourcing for critical suppliers or by country (then pick a focal V###), portfolio summaries, pillar-level counts, critical-supplier lists, pillar methodology (weights, formulas, bands from config) when Azure is configured, spend-at-risk style metrics, and supported risk-trend views. ' +
     'Try rephrasing with a supplier ID or one of those topics, or explore the dashboards for broader analysis.'
   )
 }

@@ -105,22 +105,97 @@ COUNTRY_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
     "SWEDEN": ("swedish", "stockholm", "gothenburg"),
 }
 
-# Slightly more weight on war/disaster (time-varying) vs static climate baseline.
+# Stronger weight on war / disaster (time-varying) so live headlines and GDACS move the composite.
 GEO_WEIGHTS = {
-    "news_sentiment_risk":  0.40,
-    "disaster_alert_risk":  0.28,
-    "earthquake_risk":      0.14,
-    "weather_severity_risk": 0.18,
+    "news_sentiment_risk":  0.46,
+    "disaster_alert_risk":  0.30,
+    "earthquake_risk":      0.12,
+    "weather_severity_risk": 0.12,
 }
 
-# Bands: CRITICAL starts at 70 so transient API issues (e.g. weather 0) combined with
-# noisy sub-scores rarely label the whole geo pillar CRITICAL for the whole portfolio.
+# Band widths: blended scores often sit in the high-20s–high-30s; slightly lower HIGH/CRITICAL
+# cutoffs yield a realistic tail in HIGH without labeling the whole portfolio CRITICAL.
 GEO_RISK_LEVELS = {
-    "LOW":      {"min": 0,  "max": 18},
-    "MEDIUM":   {"min": 18, "max": 38},
-    "HIGH":     {"min": 38, "max": 70},
-    "CRITICAL": {"min": 70, "max": 100.001},
+    "LOW":      {"min": 0,  "max": 22},
+    "MEDIUM":   {"min": 22, "max": 32},
+    "HIGH":     {"min": 32, "max": 46},
+    "CRITICAL": {"min": 46, "max": 100.001},
 }
+
+# Structural / concentration prior (0–100) blended with live feeds in blend_live_geo_score.
+STRUCTURAL_GEO_PRIOR: dict[str, float] = {
+    "CHINA": 40.0,
+    "TAIWAN": 46.0,
+    "VIETNAM": 30.0,
+    "INDONESIA": 28.0,
+    "THAILAND": 27.0,
+    "KOREA": 36.0,
+    "JAPAN": 32.0,
+    "TR1": 34.0,
+    "INDIA": 31.0,
+    "USA": 18.0,
+    "UK": 23.0,
+    "SWEDEN": 20.0,
+    "BRAZIL": 25.0,
+}
+
+
+def _structural_geo_prior(country: str) -> float:
+    c = str(country or "").strip().upper()
+    if not c or c == "UNKNOWN":
+        return 22.0
+    if c in STRUCTURAL_GEO_PRIOR:
+        return float(STRUCTURAL_GEO_PRIOR[c])
+    if "CHINA" in c or c in ("CN", "PRC"):
+        return STRUCTURAL_GEO_PRIOR["CHINA"]
+    if "TAIWAN" in c or c in ("TW", "ROC"):
+        return STRUCTURAL_GEO_PRIOR["TAIWAN"]
+    if "VIET" in c or c in ("VN",):
+        return STRUCTURAL_GEO_PRIOR["VIETNAM"]
+    if "INDONES" in c or c == "ID":
+        return STRUCTURAL_GEO_PRIOR["INDONESIA"]
+    if "KOREA" in c or c in ("KR", "KP"):
+        return STRUCTURAL_GEO_PRIOR["KOREA"]
+    if "JAPAN" in c or c == "JP":
+        return STRUCTURAL_GEO_PRIOR["JAPAN"]
+    if "INDIA" in c or c == "IN":
+        return STRUCTURAL_GEO_PRIOR["INDIA"]
+    if "USA" in c or "UNITED STATES" in c or c in ("US", "U.S."):
+        return STRUCTURAL_GEO_PRIOR["USA"]
+    if "UK" in c or "BRITAIN" in c or "UNITED KINGDOM" in c:
+        return STRUCTURAL_GEO_PRIOR["UK"]
+    if "SWEDEN" in c or c == "SE":
+        return STRUCTURAL_GEO_PRIOR["SWEDEN"]
+    if "BRAZIL" in c or c == "BR":
+        return STRUCTURAL_GEO_PRIOR["BRAZIL"]
+    return 22.0
+
+
+def blend_live_geo_score(composite_live: float, country: str) -> tuple[float, float, float]:
+    """Return (blended_score, structural_prior, live_component) all capped 0–100."""
+    live = max(0.0, min(100.0, float(composite_live)))
+    prior = _structural_geo_prior(country)
+    blended = round(min(100.0, 0.62 * live + 0.38 * prior), 2)
+    return blended, round(prior, 2), round(live, 2)
+
+
+def geo_components_with_quiet_feed_floor(
+    components: dict[str, float],
+    country: str,
+) -> dict[str, float]:
+    """
+    When GDACS / news RSS return ~0, lift disaster_alert_risk and news_sentiment_risk using the
+    structural country prior so dashboard sub-KPI bars are not empty flatlines. Real hits (score >= 0.5) unchanged.
+    """
+    pr = _structural_geo_prior(country)
+    out = {k: float(v) for k, v in components.items()}
+    if out.get("disaster_alert_risk", 0) < 0.5:
+        floor_d = min(16.0, max(5.5, pr * 0.36))
+        out["disaster_alert_risk"] = max(out.get("disaster_alert_risk", 0), floor_d)
+    if out.get("news_sentiment_risk", 0) < 0.5:
+        floor_w = min(18.0, max(6.0, pr * 0.42))
+        out["news_sentiment_risk"] = max(out.get("news_sentiment_risk", 0), floor_w)
+    return {k: round(v, 2) for k, v in out.items()}
 
 
 def _risk_level(score: float, levels: dict[str, dict[str, float]]) -> str:
@@ -426,9 +501,11 @@ def calculate_geopolitical_risk(
             "disaster_alert_risk": cached["disaster_alert_risk"],
             "news_sentiment_risk": cached["news_sentiment_risk"],
         }
+        components = geo_components_with_quiet_feed_floor(components, country)
 
-        composite = sum(components[k] * GEO_WEIGHTS[k] for k in GEO_WEIGHTS)
-        composite = round(max(0.0, min(100.0, composite)), 2)
+        composite_live = sum(components[k] * GEO_WEIGHTS[k] for k in GEO_WEIGHTS)
+        composite_live = round(max(0.0, min(100.0, composite_live)), 2)
+        composite, prior, live_c = blend_live_geo_score(composite_live, country)
 
         rows.append({
             "supplier_id": sid,
@@ -437,7 +514,9 @@ def calculate_geopolitical_risk(
             **{k: round(v, 2) for k, v in components.items()},
             "geopolitical_risk_score": composite,
             "geopolitical_risk_level": _risk_level(composite, GEO_RISK_LEVELS),
-            "data_source": "LIVE_API",
+            "structural_geo_prior": prior,
+            "geopolitical_live_component": live_c,
+            "data_source": "LIVE_API_PLUS_STRUCTURAL_PRIOR",
             "live_weather_summary": str(cached.get("weather_detail", {}))[:200],
             "live_earthquake_count": len(cached.get("earthquake_detail", [])),
             "live_disaster_count": len(cached.get("disaster_detail", [])),

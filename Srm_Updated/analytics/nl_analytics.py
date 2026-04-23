@@ -35,27 +35,31 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
     ):
         return "combined_auto_alerts_and_critical_alternates", {}
 
-    # Open CRITICAL workflow alerts (SQLite), not supplier risk level
-    if "alert" in m and "critical" in m and any(p in m for p in ("how many", "count", "number of")):
-        return "alert_statistics", {}
-
-    if any(
-        p in m
-        for p in (
-            "open alert",
-            "how many alert",
-            "how many alerts",
-            "number of alerts",
-            "alert count",
-            "alerts by",
-            "alert statistics",
-            "number of alert",
+    # Workflow alerts: default to overall CRITICAL supplier count (dashboard-aligned). Broad match so "alerts" alone
+    # does not fall through to the general LLM.
+    if re.search(r"\balerts?\b", m) and not ("disaster" in m and "alert" in m):
+        short = len(m.split()) <= 5
+        asks = any(
+            w in m
+            for w in (
+                "how many",
+                "count",
+                "number",
+                "open",
+                "what",
+                "show",
+                "tell",
+                "list",
+                "status",
+                "about",
+                "workflow",
+                "critical",
+                "rule",
+                "auto",
+            )
         )
-    ):
-        return "alert_statistics", {}
-
-    if re.search(r"\b(auto|automatic)\s+alerts?\b", m):
-        return "alert_statistics", {}
+        if asks or short:
+            return "alert_statistics", {}
 
     if any(p in m for p in ("store health", "sqlite", "database path", "rag chunk")):
         return "store_health", {}
@@ -592,36 +596,16 @@ def run_nl_analytics(
 def _format_summary(query: str, result: dict[str, Any], user_message: str | None = None) -> str:
     try:
         if query == "alert_statistics":
-            auto_n = int(result.get("open_auto_count") or 0)
-            auto_crit = int(result.get("open_auto_critical_count") or 0)
-            rail_n = int(result.get("open_critical_count") or 0)
-            manual_crit = max(0, rail_n - auto_crit)
-            um = _norm(user_message or "")
-            if "critical" in um and "alert" in um:
-                return (
-                    f"**Open AUTO + CRITICAL alerts:** {auto_crit}\n"
-                    f"(All open AUTO alerts, any severity: **{auto_n}**.)"
-                )
-            # Dashboard Alerts rail uses GET /api/alerts?status=open&severity=critical (AUTO + MANUAL).
+            n = int(result.get("overall_critical_supplier_count") or 0)
             return (
-                f"**Open CRITICAL alerts** (same filter as the dashboard alerts rail): **{rail_n}**\n"
-                f"**AUTO (critical):** {auto_crit} · **MANUAL (critical):** {manual_crit}\n"
-                f"**Open AUTO (any severity):** {auto_n}"
+                f"**Critical suppliers:** {n} (overall CRITICAL — same as the dashboard Critical Alerts KPI)."
             )
 
         if query == "combined_auto_alerts_and_critical_alternates":
-            al = result.get("alerts") or {}
             pool = result.get("critical_alternate_pool") or {}
-            ac = int(al.get("open_auto_count") or 0)
-            acc = int(al.get("open_auto_critical_count") or 0)
             cnt = int(pool.get("critical_supplier_count") or 0)
             ids = ", ".join(str(x) for x in (pool.get("supplier_ids") or [])[:20])
-            return (
-                f"**Open AUTO alerts (all severities):** {ac}\n"
-                f"**Open AUTO + CRITICAL:** {acc}\n\n"
-                f"**{cnt}** overall-CRITICAL suppliers in the alternate-sourcing pool.\n"
-                f"**Supplier IDs:** {ids or '—'}"
-            )
+            return f"**Critical suppliers:** {cnt}. IDs: {ids or '—'}"
 
         if query == "alternate_ranking_help":
             cc = result.get("country_filter") or "—"
@@ -654,6 +638,14 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
             lines = [f"**Portfolio Summary** — {n} suppliers monitored"]
             if gen:
                 lines.append(f"Snapshot time (latest overview): {gen}")
+            sm0 = result.get("summary") or {}
+            lf = sm0.get("suppliers_loaded_from_master_file")
+            rm = sm0.get("suppliers_removed_for_data_quality")
+            if lf is not None and rm is not None:
+                lines.append(
+                    f"Master file → monitored: **{int(lf)}** loaded → **{n}** in overview; **{int(rm)}** removed for data quality "
+                    f"(UNKNOWN country / bad vendor_mco)."
+                )
             lines.append(f"Average overall risk: {avgs.get('overall_risk_score', '—')} (simple mean across suppliers, not spend-weighted)")
             lines.append(f"Operational avg: {avgs.get('performance_risk_score', '—')}, Financial avg: {avgs.get('financial_risk_score', '—')}")
             lines.append(f"Geopolitical avg: {avgs.get('geopolitical_risk_score', '—')}, Dependency avg: {avgs.get('dependency_risk_score', '—')}")

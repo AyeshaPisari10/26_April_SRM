@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import axios from 'axios'
 import {
@@ -266,22 +266,31 @@ function PillarSummaryVisual({
   )
 }
 
+type AltSnip = {
+  supplier_id: string
+  supplier_name?: string
+  country?: string
+  pipeline_final_score?: number
+}
+
 function TopSuppliersList({
   rows,
   scoreKey,
   levelKey,
   color,
   title,
+  fetchAlternates = false,
 }: {
   rows: SupplierRow[]
   scoreKey: keyof SupplierRow
   levelKey: keyof SupplierRow
   color: string
   title: string
+  fetchAlternates?: boolean
 }) {
   const sorted = useMemo(() => {
     return [...rows]
-      .filter(r => {
+      .filter((r) => {
         const v = r[scoreKey]
         return v != null && typeof v === 'number' && !Number.isNaN(v)
       })
@@ -293,6 +302,47 @@ function TopSuppliersList({
       .slice(0, 3)
   }, [rows, scoreKey])
 
+  const [altMap, setAltMap] = useState<Record<string, AltSnip[] | undefined>>({})
+
+  useEffect(() => {
+    if (!fetchAlternates || sorted.length === 0) {
+      setAltMap({})
+      return
+    }
+    let cancel = false
+    const cohort = sorted
+    Promise.all(
+      cohort.map((r) => {
+        const sid = r.supplier_id
+        return axios
+          .get<{ alternates?: Array<Record<string, unknown>> }>(
+            `/api/supplier/${encodeURIComponent(sid)}/alternates?ranked=1&live_enrich_top=0&limit=8`,
+            { timeout: 120_000 },
+          )
+          .then((res) => {
+            const raw = res.data.alternates ?? []
+            const snips: AltSnip[] = raw.slice(0, 2).map((a) => ({
+              supplier_id: String(a.supplier_id ?? ''),
+              supplier_name: a.supplier_name != null ? String(a.supplier_name) : undefined,
+              country: a.country != null ? String(a.country) : undefined,
+              pipeline_final_score:
+                typeof a.pipeline_final_score === 'number' ? a.pipeline_final_score : undefined,
+            }))
+            return { sid, snips }
+          })
+          .catch(() => ({ sid, snips: [] as AltSnip[] }))
+      }),
+    ).then((pairs) => {
+      if (cancel) return
+      const m: Record<string, AltSnip[] | undefined> = {}
+      for (const { sid, snips } of pairs) m[sid] = snips
+      setAltMap(m)
+    })
+    return () => {
+      cancel = true
+    }
+  }, [fetchAlternates, sorted])
+
   return (
     <div className="mt-2 rounded-xl border border-slate-100 bg-slate-50/80 p-3">
       <p className="text-[9px] font-bold uppercase tracking-wider text-slate-500 mb-2">{title}</p>
@@ -303,19 +353,54 @@ function TopSuppliersList({
           {sorted.map((r, i) => {
             const score = Number(r[scoreKey] ?? 0)
             const level = String(r[levelKey] ?? '').toUpperCase()
-            const levelCls = level === 'CRITICAL' ? 'bg-rose-100 text-rose-800'
-              : level === 'HIGH' ? 'bg-amber-100 text-amber-800'
-              : level === 'MEDIUM' ? 'bg-slate-100 text-slate-700'
-              : 'bg-emerald-50 text-emerald-800'
+            const levelCls =
+              level === 'CRITICAL'
+                ? 'bg-rose-100 text-rose-800'
+                : level === 'HIGH'
+                  ? 'bg-amber-100 text-amber-800'
+                  : level === 'MEDIUM'
+                    ? 'bg-slate-100 text-slate-700'
+                    : 'bg-emerald-50 text-emerald-800'
+            const alts = altMap[r.supplier_id]
             return (
-              <div key={r.supplier_id} className="flex items-center gap-2" title={`${r.supplier_name || ''} (${r.supplier_id})`}>
-                <span className="text-[10px] font-bold text-slate-400 w-4">{i + 1}</span>
-                <div className="min-w-0 flex-1">
-                  <p className="text-[11px] font-semibold text-slate-800 leading-tight break-words">{r.supplier_name || r.supplier_id}</p>
-                  <p className="text-[10px] font-mono text-slate-400">{r.supplier_id}</p>
+              <div key={r.supplier_id} className="rounded-lg bg-white/60 border border-slate-100/90 px-2 py-2">
+                <div
+                  className="flex items-center gap-2"
+                  title={`${r.supplier_name || ''} (${r.supplier_id})`}
+                >
+                  <span className="text-[10px] font-bold text-slate-400 w-4">{i + 1}</span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[11px] font-semibold text-slate-800 leading-tight break-words">
+                      {r.supplier_name || r.supplier_id}
+                    </p>
+                    <p className="text-[10px] font-mono text-slate-400">{r.supplier_id}</p>
+                  </div>
+                  <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${levelCls}`}>{level}</span>
+                  <span className="shrink-0 text-[11px] font-bold tabular-nums" style={{ color }}>
+                    {score.toFixed(1)}
+                  </span>
                 </div>
-                <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${levelCls}`}>{level}</span>
-                <span className="shrink-0 text-[11px] font-bold tabular-nums" style={{ color }}>{score.toFixed(1)}</span>
+                {fetchAlternates ? (
+                  <div className="mt-2 ml-6 border-l-2 border-slate-200 pl-2 space-y-1">
+                    <p className="text-[8px] font-bold uppercase tracking-wider text-slate-400">Top alternates</p>
+                    {alts === undefined ? (
+                      <p className="text-[10px] text-slate-400">Loading…</p>
+                    ) : alts.length === 0 ? (
+                      <p className="text-[10px] text-slate-400">No ranked alternates</p>
+                    ) : (
+                      alts.map((a) => (
+                        <div key={a.supplier_id} className="text-[10px] text-slate-700 leading-snug">
+                          <span className="font-mono font-semibold text-slate-800">{a.supplier_id}</span>
+                          {a.supplier_name ? ` · ${a.supplier_name}` : ''}
+                          {a.country ? ` · ${a.country}` : ''}
+                          {a.pipeline_final_score != null ? (
+                            <span className="text-slate-500"> · score {a.pipeline_final_score.toFixed(2)}</span>
+                          ) : null}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                ) : null}
               </div>
             )
           })}
@@ -581,43 +666,79 @@ type PoMonthlyPoint = {
   total_po_value?: number | null
 }
 
-/** Monthly rollups from Processed_data/po_data.csv (same source as operational scoring). */
+const poTrendMonthInputCls =
+  'rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 max-w-[11rem]'
+
+/** Monthly rollups from Processed_data/po_data.csv; From/To filter applied on Apply. */
 function PoOperationalMonthlyTrendChart({ refreshKey }: { refreshKey?: number }) {
+  const [draftStart, setDraftStart] = useState('')
+  const [draftEnd, setDraftEnd] = useState('')
+  const [applied, setApplied] = useState({ start: '', end: '', requestId: 0 })
+  const [periodBounds, setPeriodBounds] = useState<{ min?: string | null; max?: string | null } | null>(null)
   const [payload, setPayload] = useState<{
     points: PoMonthlyPoint[]
     note?: string
     bucket?: string
   }>({ points: [] })
 
+  const chartRemountKey = `${applied.start}|${applied.end}|${applied.requestId}|${refreshKey ?? 0}`
+  const poFetchGen = useRef(0)
+
   useEffect(() => {
+    poFetchGen.current += 1
+    const gen = poFetchGen.current
     let cancel = false
+    const params: Record<string, unknown> = {
+      limit_months: 24,
+      window_months: 1,
+    }
+    const ps = applied.start.trim()
+    const pe = applied.end.trim()
+    if (ps) params.period_start = ps
+    if (pe) params.period_end = pe
+
+    const qs = new URLSearchParams()
+    qs.set('_rev', String(applied.requestId))
+    if (ps) qs.set('period_start', ps)
+    if (pe) qs.set('period_end', pe)
+    const url = `/api/metrics/query?${qs}`
+
     axios
       .post<{
         result?: {
           points?: PoMonthlyPoint[]
           note?: string
           bucket?: string
+          filter_meta?: { period_bounds?: { min?: string | null; max?: string | null } }
         }
-      }>('/api/metrics/query', {
-        query: 'po_operational_monthly_trend',
-        params: { limit_months: 24 },
-      })
+      }>(
+        url,
+        {
+          query: 'po_operational_monthly_trend',
+          params,
+        },
+        {
+          headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+        },
+      )
       .then((r) => {
-        if (!cancel) {
-          setPayload({
-            points: (r.data.result?.points as PoMonthlyPoint[]) ?? [],
-            note: r.data.result?.note,
-            bucket: r.data.result?.bucket,
-          })
-        }
+        if (cancel || poFetchGen.current !== gen) return
+        const res = r.data.result
+        setPayload({
+          points: (res?.points as PoMonthlyPoint[]) ?? [],
+          note: res?.note,
+          bucket: res?.bucket,
+        })
+        const b = res?.filter_meta?.period_bounds
+        if (b) setPeriodBounds(b)
       })
       .catch(() => {
-        if (!cancel) setPayload({ points: [] })
+        if (!cancel && poFetchGen.current === gen) setPayload({ points: [] })
       })
     return () => {
       cancel = true
     }
-  }, [refreshKey])
+  }, [refreshKey, applied.start, applied.end, applied.requestId])
 
   const chartData = useMemo(() => payload.points, [payload.points])
   const hasData = chartData.length > 0
@@ -637,18 +758,51 @@ function PoOperationalMonthlyTrendChart({ refreshKey }: { refreshKey?: number })
 
   return (
     <div className="mt-2">
-      <p className="mb-1 text-[9px] font-bold uppercase tracking-wider text-slate-500">
-        PO history trend · by month of arrival
-      </p>
-      <p className="mb-1 text-[9px] leading-snug text-slate-400">
-        Averages across PO lines: delay (days vs due), quality score, fill %, rejection %; second chart: distinct POs and
-        summed <span className="font-mono">po_value</span> — from{' '}
-        <span className="font-mono">Processed_data/po_data.csv</span>
-        {payload.bucket ? ` (${payload.bucket.replaceAll('_', ' ')})` : ''}.
-      </p>
+      <div className="mb-2 flex flex-wrap items-end justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/80 px-2 py-2">
+        <p className="text-[9px] font-bold uppercase tracking-wider text-slate-500">PO history trend</p>
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="flex flex-col gap-0.5 text-[9px] font-semibold text-slate-600">
+            <span className="text-slate-500">From</span>
+            <input
+              type="month"
+              value={draftStart}
+              onChange={(e) => setDraftStart(e.target.value)}
+              min={periodBounds?.min ?? undefined}
+              max={periodBounds?.max ?? undefined}
+              className={poTrendMonthInputCls}
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 text-[9px] font-semibold text-slate-600">
+            <span className="text-slate-500">To</span>
+            <input
+              type="month"
+              value={draftEnd}
+              onChange={(e) => setDraftEnd(e.target.value)}
+              min={periodBounds?.min ?? undefined}
+              max={periodBounds?.max ?? undefined}
+              className={poTrendMonthInputCls}
+            />
+          </label>
+          <button
+            type="button"
+            onClick={() => {
+              const start = draftStart.trim()
+              const end = draftEnd.trim()
+              setApplied((prev) => ({
+                start,
+                end,
+                requestId: prev.requestId + 1,
+              }))
+            }}
+            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm hover:bg-emerald-700"
+          >
+            Apply
+          </button>
+        </div>
+      </div>
       <div className="h-[200px] w-full">
         {hasData ? (
-          <ResponsiveContainer width="100%" height="100%">
+          <ResponsiveContainer key={`po-kpi-${chartRemountKey}`} width="100%" height="100%">
             <ComposedChart data={chartData} margin={{ top: 4, right: 8, left: -14, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
               <XAxis dataKey="period" tick={{ fontSize: 8 }} interval="preserveStartEnd" />
@@ -749,8 +903,7 @@ function PoOperationalMonthlyTrendChart({ refreshKey }: { refreshKey?: number })
           </ResponsiveContainer>
         ) : (
           <div className="flex h-full items-center justify-center rounded-lg bg-slate-50 px-2 text-center text-[10px] text-slate-500">
-            {payload.note ??
-              'No monthly PO aggregates yet — ensure Processed_data/po_data.csv exists and rows have arrival_date.'}
+            {payload.note?.trim() || 'No PO trend data for this window.'}
           </div>
         )}
       </div>
@@ -758,7 +911,7 @@ function PoOperationalMonthlyTrendChart({ refreshKey }: { refreshKey?: number })
         <div className="mt-2">
           <p className="mb-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-500">PO volume & value</p>
           <div className="h-[130px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
+            <ResponsiveContainer key={`po-vol-${chartRemountKey}`} width="100%" height="100%">
               <ComposedChart data={chartData} margin={{ top: 2, right: 6, left: -12, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="period" tick={{ fontSize: 8 }} interval="preserveStartEnd" />
@@ -833,32 +986,47 @@ export default function OverviewRiskColumns({
   void _rowById
 
   const [geoMapCountry, setGeoMapCountry] = useState('')
-  const [geoMapCategory, setGeoMapCategory] = useState('')
+  const [geoMapMaterialClass, setGeoMapMaterialClass] = useState('')
+  const [geoMapSubclass, setGeoMapSubclass] = useState('')
 
   const geoMapFilterOptions = useMemo(() => {
     const countries = new Set<string>()
-    const categories = new Set<string>()
+    const materialClasses = new Set<string>()
+    const subclasses = new Set<string>()
     for (const r of filtered) {
       const c = (r.country || '').trim()
       if (c) countries.add(c)
       for (const x of r.material_classes || []) {
         const s = String(x).trim()
-        if (s) categories.add(s)
+        if (s) materialClasses.add(s)
+      }
+      for (const x of r.material_subclasses || []) {
+        const s = String(x).trim()
+        if (s) subclasses.add(s)
       }
     }
-    return { countries: [...countries].sort(), categories: [...categories].sort() }
+    return {
+      countries: [...countries].sort(),
+      materialClasses: [...materialClasses].sort(),
+      subclasses: [...subclasses].sort(),
+    }
   }, [filtered])
 
   const rowsForGeoMap = useMemo(() => {
     let rows = filtered
     if (geoMapCountry) rows = rows.filter((r) => (r.country || '').trim() === geoMapCountry)
-    if (geoMapCategory) {
+    if (geoMapMaterialClass) {
       rows = rows.filter((r) =>
-        (r.material_classes || []).some((x) => String(x).trim() === geoMapCategory),
+        (r.material_classes || []).some((x) => String(x).trim() === geoMapMaterialClass),
+      )
+    }
+    if (geoMapSubclass) {
+      rows = rows.filter((r) =>
+        (r.material_subclasses || []).some((x) => String(x).trim() === geoMapSubclass),
       )
     }
     return rows
-  }, [filtered, geoMapCountry, geoMapCategory])
+  }, [filtered, geoMapCountry, geoMapMaterialClass, geoMapSubclass])
 
   const countryAgg = useMemo(() => buildCountryAggregates(rowsForGeoMap), [rowsForGeoMap])
 
@@ -928,6 +1096,10 @@ export default function OverviewRiskColumns({
           />
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-bold uppercase tracking-wide text-slate-800">Geopolitical risk</h3>
+            <p className="mt-0.5 text-[10px] leading-snug text-slate-600">
+              Measures country disruption exposure: severe weather, earthquakes, disaster alerts, and conflict-related news
+              rolled into one score.
+            </p>
             <p className="text-[10px] text-slate-500">Model weight {modelWeight(geo)}</p>
           </div>
         </div>
@@ -968,26 +1140,43 @@ export default function OverviewRiskColumns({
             </select>
           </label>
           <label className="flex flex-col gap-0.5 text-[9px] font-semibold uppercase tracking-wide text-slate-500">
-            Map · Material category
+            Map · Material class
             <select
-              value={geoMapCategory}
-              onChange={(e) => setGeoMapCategory(e.target.value)}
+              value={geoMapMaterialClass}
+              onChange={(e) => setGeoMapMaterialClass(e.target.value)}
               className="max-w-[160px] rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-normal normal-case text-slate-800"
             >
               <option value="">All (current filters)</option>
-              {geoMapFilterOptions.categories.map((c) => (
+              {geoMapFilterOptions.materialClasses.map((c) => (
                 <option key={c} value={c}>
                   {c}
                 </option>
               ))}
             </select>
           </label>
-          {(geoMapCountry || geoMapCategory) && (
+          <label className="flex flex-col gap-0.5 text-[9px] font-semibold uppercase tracking-wide text-slate-500">
+            Map · Category
+            <select
+              value={geoMapSubclass}
+              onChange={(e) => setGeoMapSubclass(e.target.value)}
+              className="max-w-[180px] rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-normal normal-case text-slate-800"
+              title="Material subclass / category from supplier–material metadata"
+            >
+              <option value="">All (current filters)</option>
+              {geoMapFilterOptions.subclasses.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </label>
+          {(geoMapCountry || geoMapMaterialClass || geoMapSubclass) && (
             <button
               type="button"
               onClick={() => {
                 setGeoMapCountry('')
-                setGeoMapCategory('')
+                setGeoMapMaterialClass('')
+                setGeoMapSubclass('')
               }}
               className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
             >
@@ -996,8 +1185,8 @@ export default function OverviewRiskColumns({
           )}
         </div>
         <p className="mb-1.5 text-[8px] leading-snug text-slate-400">
-          Map aggregates suppliers in the current overview filters, then optionally narrows by country or material class
-          (from supplier material metadata).
+          Map aggregates suppliers in the current overview filters, then optionally narrows by country, material class, or
+          category (subclass from supplier material metadata).
         </p>
 
         <div className="h-[220px] w-full overflow-hidden rounded-xl border border-slate-100 bg-slate-50">
@@ -1023,6 +1212,9 @@ export default function OverviewRiskColumns({
           />
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-bold uppercase tracking-wide text-slate-800">Operational risk</h3>
+            <p className="mt-0.5 text-[10px] leading-snug text-slate-600">
+              Measures PO execution: delivery delays, quality, fill rate, and rejections from your purchase history.
+            </p>
             <p className="text-[10px] text-slate-500">Model weight {modelWeight(perf)}</p>
           </div>
         </div>
@@ -1073,6 +1265,10 @@ export default function OverviewRiskColumns({
           />
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-bold uppercase tracking-wide text-slate-800">Financial risk</h3>
+            <p className="mt-0.5 text-[10px] leading-snug text-slate-600">
+              Measures market-linked fundamentals (debt, liquidity, profitability, volatility, trend) and optional news
+              when live data runs.
+            </p>
             <p className="text-[10px] text-slate-500">Model weight {modelWeight(fin)}</p>
           </div>
         </div>
@@ -1102,6 +1298,7 @@ export default function OverviewRiskColumns({
           levelKey="financial_risk_level"
           color={ACCENT.fin}
           title="Top financially stressed"
+          fetchAlternates
         />
 
         <PortfolioTrendChart metricKey="avg_financial" accent={ACCENT.fin} refreshKey={trendRefreshKey} />
@@ -1119,6 +1316,10 @@ export default function OverviewRiskColumns({
           />
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-bold uppercase tracking-wide text-slate-800">Dependency risk</h3>
+            <p className="mt-0.5 text-[10px] leading-snug text-slate-600">
+              Measures spend concentration, single-source materials, geography of spend, volatility, and lead time—how
+              hard it would be to replace or rebalance the supplier.
+            </p>
             <p className="text-[10px] text-slate-500">Model weight {modelWeight(dep)}</p>
           </div>
         </div>
@@ -1144,6 +1345,7 @@ export default function OverviewRiskColumns({
           levelKey="dependency_risk_level"
           color={ACCENT.dep}
           title="Most dependent suppliers"
+          fetchAlternates
         />
 
         <PortfolioTrendChart metricKey="avg_dependency" accent={ACCENT.dep} refreshKey={trendRefreshKey} />

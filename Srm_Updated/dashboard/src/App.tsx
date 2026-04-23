@@ -6,7 +6,6 @@ import AssistantDock from './components/AssistantDock'
 import LandingTab from './tabs/LandingTab'
 import AnalysisTab from './tabs/AnalysisTab'
 import type { OverviewResponse } from './types/overview'
-import type { AlertRecord } from './types/api'
 
 function formatRefreshedAt(iso: string | undefined): string {
   if (!iso) return '—'
@@ -45,30 +44,42 @@ export default function App() {
   const openAssistant = useCallback(() => setAssistantOpen(true), [])
   /** Supplier IDs matching landing-page filters; auto-scan after refresh uses this scope. */
   const alertScanScopeIdsRef = useRef<string[] | null>(null)
+  const overviewFetchGen = useRef(0)
+  const prefetchedOverviewRef = useRef<{
+    data: OverviewResponse
+    path: string
+    scopeKey: string
+  } | null>(null)
+  const prefetchDisabled = import.meta.env.VITE_SRM_DISABLE_OVERVIEW_PREFETCH === '1'
   const setAlertScanScope = useCallback((ids: string[]) => {
     alertScanScopeIdsRef.current = ids
   }, [])
 
-  const loadOverview = useCallback((refresh = false, opts?: { supplierIds?: string[]; quick?: boolean }) => {
-    const qs = new URLSearchParams()
-    if (refresh) qs.set('refresh', '1')
-    if (opts?.supplierIds && opts.supplierIds.length > 0) qs.set('supplier_ids', opts.supplierIds.join(','))
-    /** Skip live yfinance/weather/news — use analytics_output batch scores only (fast, no 429s). */
-    if (opts?.quick) qs.set('live_fin_geo', 'false')
-    const q = qs.toString()
-    const url = q ? `/api/overview?${q}` : '/api/overview'
-    return axios.get<OverviewResponse>(url).then((r) => {
-      setOverview(r.data)
-      return r.data
-    })
+  const scopeKeyForPrefetch = useCallback(() => {
+    const s = alertScanScopeIdsRef.current
+    if (s == null) return ''
+    return [...s].sort().join('\u0001')
   }, [])
 
-  const refreshOpenAlerts = useCallback(() => {
-    axios
-      .get<{ alerts: AlertRecord[] }>('/api/alerts?status=open&severity=critical&limit=10000')
-      .then((r) => setOpenAlertCount(r.data.alerts?.length ?? 0))
-      .catch(() => setOpenAlertCount(0))
-  }, [])
+  const loadOverview = useCallback(
+    (refresh = false, opts?: { supplierIds?: string[]; quick?: boolean; silent?: boolean }) => {
+      overviewFetchGen.current += 1
+      const gen = overviewFetchGen.current
+      const qs = new URLSearchParams()
+      if (refresh) qs.set('refresh', '1')
+      if (opts?.supplierIds && opts.supplierIds.length > 0) qs.set('supplier_ids', opts.supplierIds.join(','))
+      /** Skip live yfinance/weather/news — use analytics_output batch scores only (fast, no 429s). */
+      if (opts?.quick) qs.set('live_fin_geo', 'false')
+      const q = qs.toString()
+      const url = q ? `/api/overview?${q}` : '/api/overview'
+      return axios.get<OverviewResponse>(url).then((r) => {
+        if (overviewFetchGen.current !== gen) return r.data
+        if (!opts?.silent) setOverview(r.data)
+        return r.data
+      })
+    },
+    [],
+  )
 
   useEffect(() => {
     loadOverview(false, { quick: true })
@@ -77,8 +88,12 @@ export default function App() {
   }, [loadOverview])
 
   useEffect(() => {
-    refreshOpenAlerts()
-  }, [refreshOpenAlerts, overview])
+    const n =
+      overview?.suppliers?.filter(
+        (r) => String(r.overall_risk_level ?? '').trim().toUpperCase() === 'CRITICAL',
+      ).length ?? 0
+    setOpenAlertCount(n)
+  }, [overview])
 
   useEffect(() => {
     startTransition(() => {
@@ -111,22 +126,73 @@ export default function App() {
 
   const handleFetchLiveRefresh = useCallback(() => {
     if (refreshing) return
-    setRefreshing(true)
     const scope = alertScanScopeIdsRef.current
+    /** Only narrow overview to landing filters when Refresh is clicked on the overview itself. */
+    const useLandingScope =
+      location.pathname === '/' && scope != null && scope.length > 0
     const payload =
       location.pathname === '/' && scope && scope.length > 0 ? { supplier_ids: scope } : {}
+    const sk = scopeKeyForPrefetch()
+    const cached = prefetchedOverviewRef.current
+    if (
+      cached &&
+      location.pathname === cached.path &&
+      sk === cached.scopeKey
+    ) {
+      /* Invalidate any in-flight /api/overview response so it cannot overwrite this snapshot. */
+      overviewFetchGen.current += 1
+      setOverview(cached.data)
+      prefetchedOverviewRef.current = null
+      setAlertsRailKey((k) => k + 1)
+      axios.post('/api/alerts/auto-scan', payload).catch(() => {})
+      if (!prefetchDisabled) {
+        const sc = alertScanScopeIdsRef.current
+        const scopeHere =
+          location.pathname === '/' && sc != null && sc.length > 0 ? sc : null
+        const p2 = scopeHere
+          ? loadOverview(true, { supplierIds: scopeHere, silent: true })
+          : loadOverview(true, { silent: true })
+        p2
+          .then((data) => {
+            prefetchedOverviewRef.current = {
+              data,
+              path: location.pathname,
+              scopeKey: scopeKeyForPrefetch(),
+            }
+          })
+          .catch(() => {})
+      }
+      return
+    }
+
+    setRefreshing(true)
     const p =
-      scope && scope.length === 0
-        ? loadOverview(true)
-        : loadOverview(true, scope && scope.length > 0 ? { supplierIds: scope } : undefined)
+      useLandingScope && scope
+        ? loadOverview(true, { supplierIds: scope })
+        : loadOverview(true)
     p.then(() => axios.post('/api/alerts/auto-scan', payload))
       .catch(() => {})
       .finally(() => {
         setRefreshing(false)
-        refreshOpenAlerts()
         setAlertsRailKey((k) => k + 1)
+        if (prefetchDisabled) return
+        const sc = alertScanScopeIdsRef.current
+        const pathNow = location.pathname
+        const scopePrefetch = pathNow === '/' && sc != null && sc.length > 0 ? sc : null
+        const p2 = scopePrefetch
+          ? loadOverview(true, { supplierIds: scopePrefetch, silent: true })
+          : loadOverview(true, { silent: true })
+        p2
+          .then((data) => {
+            prefetchedOverviewRef.current = {
+              data,
+              path: pathNow,
+              scopeKey: scopeKeyForPrefetch(),
+            }
+          })
+          .catch(() => {})
       })
-  }, [loadOverview, refreshing, refreshOpenAlerts, location.pathname])
+  }, [loadOverview, location.pathname, prefetchDisabled, refreshing, scopeKeyForPrefetch])
 
   if (loading) {
     return (
@@ -142,15 +208,6 @@ export default function App() {
 
   const refreshedIso = overview?.meta?.overview_generated_at
   const refreshHint = overview?.meta?.refresh_scope
-  const meta = overview?.meta
-  const liveFreshnessLine =
-    meta &&
-    (meta.live_fin_geo_applied ?? 0) > 0 &&
-    meta.live_fetch_workers != null
-      ? `Live fin/geo: ${meta.live_fin_geo_applied} suppliers · ${meta.live_geo_country_fetches ?? 0} country pulls · ${meta.live_fetch_workers} parallel workers`
-      : null
-  const showGlobalHeader = location.pathname !== '/'
-
   return (
     <div className="relative flex min-h-[100dvh] min-h-screen bg-[#e8ecf3] text-gray-900">
       {navOpen ? (
@@ -194,42 +251,6 @@ export default function App() {
             </span>
           ) : null}
         </header>
-        {showGlobalHeader ? (
-          <header className="bg-[#0a1a3a] text-white shrink-0">
-            <div className="px-6 py-2.5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-blue-900/50">
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleFetchLiveRefresh}
-                  disabled={refreshing}
-                  title={refreshHint}
-                  className="px-4 py-2 rounded-lg text-sm font-semibold bg-blue-500 hover:bg-blue-400 disabled:opacity-60 disabled:cursor-not-allowed text-white shadow-sm shrink-0"
-                >
-                  {refreshing ? 'Refreshing…' : 'Refresh data'}
-                </button>
-                <div className="text-xs text-blue-200/90 leading-snug min-w-0">
-                  <div className="font-medium text-blue-100">Last updated</div>
-                  <div className="tabular-nums text-blue-200">{formatRefreshedAt(refreshedIso)}</div>
-                  {liveFreshnessLine ? (
-                    <div className="mt-1 text-[10px] text-emerald-200/90 max-w-[min(100%,22rem)]" title={refreshHint}>
-                      {liveFreshnessLine}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-              <p className="text-[10px] text-blue-300/80 max-w-xl leading-relaxed sm:text-right">
-                First open uses batch scores (fast). Refresh data runs parallel live pulls — financial per supplier in
-                scope, geopolitical once per country — for your current filters (or the full list when none selected).
-              </p>
-            </div>
-            <div className="px-6 flex items-center justify-between h-12">
-              <div>
-                <h1 className="text-base font-bold tracking-tight leading-tight">NTT DATA</h1>
-                <p className="text-[10px] text-blue-300 tracking-widest uppercase">Supply Risk Management</p>
-              </div>
-            </div>
-          </header>
-        ) : null}
 
         <main className="flex-1 overflow-auto pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           <Routes>
@@ -248,7 +269,19 @@ export default function App() {
                 />
               }
             />
-            <Route path="/analysis" element={<AnalysisTab overview={overview} onReloadOverview={reloadOverview} />} />
+            <Route
+              path="/analysis"
+              element={
+                <AnalysisTab
+                  overview={overview}
+                  onReloadOverview={reloadOverview}
+                  onLiveDataRefresh={handleFetchLiveRefresh}
+                  liveRefreshing={refreshing}
+                  snapshotRevision={overview?.meta?.overview_generated_at}
+                  alertsRefreshKey={alertsRailKey}
+                />
+              }
+            />
             <Route path="/chat" element={<OpenAssistantRoute onOpen={openAssistant} />} />
             <Route path="/alerts" element={<Navigate to={{ pathname: '/', hash: 'critical-alerts' }} replace />} />
             <Route path="/alternates" element={<Navigate to="/" replace />} />

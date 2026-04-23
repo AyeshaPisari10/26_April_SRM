@@ -41,6 +41,11 @@ import numpy as np
 import pandas as pd
 
 from analytics import ssl_compat
+from analytics.alternate_regional import (
+    build_regional_alternates,
+    build_similar_class_alternates,
+    merge_proximity_fallback_rows,
+)
 from analytics.geopolitical_risk import (
     GEO_RISK_LEVELS as _GEO_RISK_LEVELS,
     GEO_WEIGHTS as _GEO_COMPONENT_WEIGHTS,
@@ -48,6 +53,8 @@ from analytics.geopolitical_risk import (
     WAR_CONFLICT_KEYWORDS,
     _climate_baseline_risk,
     _gdacs_text_matches_country,
+    blend_live_geo_score,
+    geo_components_with_quiet_feed_floor,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,8 +73,6 @@ try:
     import feedparser
 except ImportError:
     feedparser = None
-
-FINNHUB_API_KEY = "d7b5r81r01ql9e4led00d7b5r81r01ql9e4led0g"
 
 _SRM_ROOT = Path(__file__).resolve().parent.parent
 
@@ -243,6 +248,11 @@ class RiskEngine:
         logger.info("Financial proxy config loaded — %d direct overrides, %d domain proxies",
                      len([k for k in self.proxy_cfg.get("direct_overrides", {}) if not k.startswith("_")]),
                      len([k for k in self.proxy_cfg.get("domain_region_proxy", {}) if not k.startswith("_")]))
+        # Same resolution order as analytics/financial_risk.calculate_financial_risk (env overrides JSON).
+        self._finnhub_api_key = (
+            (os.environ.get("FINNHUB_API_KEY") or "").strip()
+            or str(self.proxy_cfg.get("finnhub_api_key", "") or "").strip()
+        )
 
         self._clean_data()
         self._build_kpis()
@@ -267,6 +277,7 @@ class RiskEngine:
 
     def _clean_data(self):
         sm = self.supplier_master
+        self.suppliers_loaded_from_master_file = int(len(sm))
         before_count = len(sm)
         normalize = {"Indonesia": "INDONESIA", "Vietnam": "VIETNAM", "CN": "CHINA",
                       "VN": "VIETNAM", "DONGGUAN": "CHINA", "SUEDE": "SWEDEN", "TR1": "JAPAN"}
@@ -287,6 +298,7 @@ class RiskEngine:
         removed_ids = set(sm[is_unknown]["supplier_id"].astype(str))
         sm = sm[~is_unknown].reset_index(drop=True)
         self.supplier_master = sm
+        self.suppliers_removed_for_data_quality = int(len(removed_ids))
 
         po_before = len(self.po_data)
         self.po_data = self.po_data[~self.po_data["supplier_id"].astype(str).isin(removed_ids)].reset_index(drop=True)
@@ -366,7 +378,8 @@ class RiskEngine:
         limit: int = 50,
     ) -> dict[str, Any]:
         """
-        Suppliers that share at least one material with the focal supplier (from supplier_material links).
+        Suppliers that share at least one material code with the focal supplier (supplier_material links only).
+        For proximity fallbacks when this list is empty, use ``get_alternate_suppliers_with_fallback``.
         """
         sid = str(supplier_id).strip()
         sm_link = self.supplier_material
@@ -375,11 +388,18 @@ class RiskEngine:
             mc = str(material_code).strip()
             mats = [mc] if mc in mats else []
         if not mats:
+            try:
+                disc0 = int(os.environ.get("SRM_ALT_DISCOVERY_POOL", "250") or 250)
+            except ValueError:
+                disc0 = 250
+            disc0 = max(1, min(disc0, 500))
             return {
                 "focal_supplier_id": sid,
                 "materials_considered": [],
                 "alternates": [],
                 "note": "No linked materials for this supplier (or material filter did not match).",
+                "discovery_pool_cap": disc0,
+                "candidates_in_pool": 0,
             }
 
         alt_df = sm_link[sm_link["material_code"].astype(str).isin(mats)]
@@ -395,8 +415,21 @@ class RiskEngine:
                     "country": str(r.get("country", "")),
                 }
 
+        try:
+            disc = int(os.environ.get("SRM_ALT_DISCOVERY_POOL", "250") or 250)
+        except ValueError:
+            disc = 250
+        disc = max(1, min(disc, 500))
+        sorted_pairs = sorted(share.items(), key=lambda x: -len(x[1]))
+        pool_pairs = sorted_pairs[:disc]
+        try:
+            resp_lim = max(1, int(limit))
+        except (TypeError, ValueError):
+            resp_lim = 50
+        take_pairs = pool_pairs[: min(resp_lim, len(pool_pairs))]
+
         alts: list[dict[str, Any]] = []
-        for other, mset in sorted(share.items(), key=lambda x: -len(x[1]))[:limit]:
+        for other, mset in take_pairs:
             m = meta.get(other, {})
             alts.append(
                 {
@@ -411,7 +444,80 @@ class RiskEngine:
             "focal_supplier_id": sid,
             "materials_considered": mats,
             "alternates": alts,
+            "discovery_pool_cap": disc,
+            "candidates_in_pool": len(pool_pairs),
         }
+
+    def get_alternate_suppliers_with_fallback(
+        self,
+        supplier_id: str,
+        material_code: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """
+        Material overlap first (same as ``get_alternate_suppliers``). If no alternates, add similar
+        material-class suppliers, then regional / MCO proximity (see ``alternate_regional``).
+        """
+        core = self.get_alternate_suppliers(supplier_id, material_code=material_code, limit=limit)
+        if core.get("alternates"):
+            out = dict(core)
+            out["discovery_mode"] = "material_overlap"
+            return out
+
+        try:
+            disc = int(os.environ.get("SRM_ALT_DISCOVERY_POOL", "250") or 250)
+        except ValueError:
+            disc = 250
+        disc = max(1, min(disc, 500))
+        try:
+            resp_lim = max(1, int(limit))
+        except (TypeError, ValueError):
+            resp_lim = 50
+
+        sid = str(supplier_id).strip()
+        mats = list(core.get("materials_considered") or [])
+        similar, sim_note = build_similar_class_alternates(
+            self.supplier_material,
+            self.material_master,
+            sid,
+            mats,
+            pool_cap=disc,
+            response_limit=resp_lim,
+        )
+        regional, reg_note = build_regional_alternates(
+            self.supplier_master,
+            sid,
+            pool_cap=disc,
+            response_limit=resp_lim,
+        )
+        merged = merge_proximity_fallback_rows(similar, regional, response_limit=min(resp_lim, disc))
+
+        base_note = core.get("note")
+        if merged:
+            parts = ["No exact material overlap in supplier_material for this request."]
+            if sim_note:
+                parts.append(sim_note)
+            if reg_note:
+                parts.append(reg_note)
+            note = " ".join(parts)
+        elif not mats:
+            note = (
+                base_note or "No linked materials for this focal."
+            ) + (
+                " No similar material-class or regional proximity alternates were found."
+            )
+        else:
+            note = (
+                "No other suppliers share these material codes; no similar material-class or "
+                "regional proximity alternates were found."
+            )
+
+        out = dict(core)
+        out["alternates"] = merged
+        out["discovery_mode"] = "proximity_fallback"
+        out["candidates_in_pool"] = len(merged)
+        out["note"] = note.strip()
+        return out
 
     # ══════════════════════════════════════════════════════════════════
     #  FINANCIAL RISK — fetched LIVE from yfinance + Finnhub
@@ -577,7 +683,8 @@ class RiskEngine:
         if not requests:
             logger.warning("FINNHUB: requests library not installed, skipping %s", ticker)
             return None
-        if not FINNHUB_API_KEY:
+        key = (self._finnhub_api_key or "").strip()
+        if not key:
             return None
         try:
             end = datetime.now(timezone.utc)
@@ -587,8 +694,8 @@ class RiskEngine:
             for fh_sym in self._finnhub_symbol_candidates(ticker):
                 url = (f"https://finnhub.io/api/v1/company-news?symbol={quote(fh_sym)}"
                        f"&from={start.strftime('%Y-%m-%d')}&to={end.strftime('%Y-%m-%d')}"
-                       f"&token={FINNHUB_API_KEY}")
-                logger.debug("FINNHUB: GET %s", url.replace(FINNHUB_API_KEY, "***"))
+                       f"&token={key}")
+                logger.debug("FINNHUB: GET %s", url.replace(key, "***"))
                 r = ssl_compat.http_get(url)
                 r.raise_for_status()
                 cand = r.json()
@@ -605,8 +712,11 @@ class RiskEngine:
                 if any(kw in (a.get("headline", "") + " " + a.get("summary", "")).lower() for kw in NEGATIVE_COMPANY_KEYWORDS)
             )
             logger.debug("FINNHUB: ticker=%s sym=%s → %d articles, %d negative", ticker, used_sym, len(articles), neg)
-            vol_signal = min(18.0, math.sqrt(float(len(articles))) * 2.2) if articles else 0.0
-            news_risk = min(100.0, neg * 24 + vol_signal) if articles else None
+            n = float(len(articles))
+            vol_signal = min(22.0, 3.2 + math.sqrt(n) * 2.85) if articles else 0.0
+            # Coverage / attention: headline flow without keyword hits still implies monitoring load.
+            neutral_flow = (min(16.0, 1.4 + 0.42 * n) if neg == 0 else 0.0) if articles else 0.0
+            news_risk = min(100.0, neg * 24.0 + vol_signal + neutral_flow) if articles else None
             return {
                 "total_articles": len(articles),
                 "negative_articles": neg,
@@ -627,6 +737,8 @@ class RiskEngine:
         vol = yf_data.get("daily_volatility") if yf_data else None
         ret = yf_data.get("annual_return") if yf_data else None
         news = fh_data.get("news_sentiment_risk") if fh_data else None
+        if news is not None and news < 1.0 and fh_data and int(fh_data.get("total_articles") or 0) > 0:
+            news = max(news, 4.0)
         scored = {
             "debt_risk": min(100, max(0, de * 30)) if de is not None else None,
             "liquidity_risk": max(0, min(100, (2.0 - cr) * 60)) if cr is not None else None,
@@ -635,6 +747,12 @@ class RiskEngine:
             "market_trend_risk": max(0, min(100, -ret * 200)) if ret is not None else None,
             "news_sentiment_risk": news,
         }
+        if scored.get("news_sentiment_risk") is None and yf_data is not None:
+            v = yf_data.get("daily_volatility")
+            if v is not None and float(v) > 0:
+                scored["news_sentiment_risk"] = round(min(36.0, 7.0 + float(v) * 3400.0), 2)
+            else:
+                scored["news_sentiment_risk"] = 11.0
         avail = {k: v for k, v in scored.items() if v is not None and k in weights}
         if not avail:
             return scored, None
@@ -699,19 +817,29 @@ class RiskEngine:
             "disaster_alert_risk": disasters["score"],
             "news_sentiment_risk": news["score"],
         }
+        components = geo_components_with_quiet_feed_floor(components, str(country or ""))
         w = dict(_GEO_COMPONENT_WEIGHTS)
         levels = dict(_GEO_RISK_LEVELS)
 
-        composite = round(sum(components[k] * w[k] for k in w), 2)
-        logger.info("GEO [%s] components=%s → score=%.2f, level=%s",
-                     country, {k: round(v, 2) for k, v in components.items()},
-                     composite, _risk_level(composite, levels))
+        composite_live = round(sum(components[k] * w[k] for k in w), 2)
+        composite, prior, live_c = blend_live_geo_score(composite_live, str(country or ""))
+        logger.info(
+            "GEO [%s] components=%s → live=%.2f prior=%.2f blended=%.2f level=%s",
+            country,
+            {k: round(v, 2) for k, v in components.items()},
+            live_c,
+            prior,
+            composite,
+            _risk_level(composite, levels),
+        )
 
         out = {
             **info,
             "components": components,
             "geopolitical_risk_score": composite,
             "geopolitical_risk_level": _risk_level(composite, levels),
+            "structural_geo_prior": prior,
+            "geopolitical_live_component": live_c,
             "live_data": {
                 "weather_forecast": weather["detail"],
                 "recent_earthquakes": earthquakes["detail"],
@@ -727,6 +855,8 @@ class RiskEngine:
                 "components": out["components"],
                 "geopolitical_risk_score": out["geopolitical_risk_score"],
                 "geopolitical_risk_level": out["geopolitical_risk_level"],
+                "structural_geo_prior": out.get("structural_geo_prior"),
+                "geopolitical_live_component": out.get("geopolitical_live_component"),
                 "live_data": out["live_data"],
                 "data_sources": out["data_sources"],
                 "fetched_at": out["fetched_at"],

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import type { AlertRecord } from '../../types/api'
@@ -9,6 +9,80 @@ function normOverallLv(row: SupplierRow | undefined): string {
   const s = String(row.overall_risk_level ?? '').trim().toUpperCase()
   if (s === 'CRITICAL') return 'CRITICAL'
   return ''
+}
+
+function stableSyntheticAlertId(sid: string): number {
+  let h = 0
+  for (let i = 0; i < sid.length; i++) h = (h * 31 + sid.charCodeAt(i)) | 0
+  return h >= 0 ? -h - 1 : h
+}
+
+function syntheticCriticalAlert(sid: string, row: SupplierRow | undefined): AlertRecord {
+  const ov = row?.overall_risk_score
+  const ps = typeof ov === 'number' && !Number.isNaN(ov) ? ov : 0
+  return {
+    id: stableSyntheticAlertId(sid),
+    public_id: `synthetic-critical-${sid}`,
+    supplier_id: sid,
+    alert_type: 'AUTO',
+    severity: 'critical',
+    title: `${sid} — Overall CRITICAL`,
+    body: 'Overall composite risk is CRITICAL. No separate sourcing rule fired yet — review alternates and mitigation.',
+    status: 'open',
+    risk_context_json: null,
+    created_at: new Date().toISOString(),
+    resolved_at: null,
+    synthetic: true,
+    priority_score: ps,
+    priority_risk_score: typeof ov === 'number' ? ov : null,
+  }
+}
+
+/** One row per overall-CRITICAL supplier; dedupe SQLite alerts; placeholder when no rule exists. */
+function mergeCriticalRailAlerts(
+  raw: AlertRecord[],
+  supplierRowsById: Map<string, SupplierRow> | undefined,
+  onlyForOverallCritical: boolean,
+): AlertRecord[] {
+  const critIds: string[] = []
+  if (supplierRowsById?.size) {
+    for (const [sid, row] of supplierRowsById) {
+      if (normOverallLv(row) === 'CRITICAL') critIds.push(sid)
+    }
+  }
+
+  if (onlyForOverallCritical && supplierRowsById && supplierRowsById.size > 0 && critIds.length === 0) {
+    return []
+  }
+
+  const bySid = new Map<string, AlertRecord>()
+  for (const a of raw) {
+    const sid = String(a.supplier_id || '').trim()
+    if (!sid) continue
+    if (onlyForOverallCritical && critIds.length > 0 && !critIds.includes(sid)) continue
+    const prev = bySid.get(sid)
+    const pa = prev?.priority_score
+    const pb = a.priority_score
+    const na = typeof pa === 'number' && !Number.isNaN(pa) ? pa : -1
+    const nb = typeof pb === 'number' && !Number.isNaN(pb) ? pb : -1
+    if (!prev || nb > na) bySid.set(sid, a)
+  }
+
+  if (onlyForOverallCritical && critIds.length > 0) {
+    for (const sid of critIds) {
+      if (!bySid.has(sid)) {
+        bySid.set(sid, syntheticCriticalAlert(sid, supplierRowsById?.get(sid)))
+      }
+    }
+  }
+
+  const list = Array.from(bySid.values())
+  list.sort((a, b) => {
+    const pa = a.priority_score != null && !Number.isNaN(Number(a.priority_score)) ? Number(a.priority_score) : -1
+    const pb = b.priority_score != null && !Number.isNaN(Number(b.priority_score)) ? Number(b.priority_score) : -1
+    return pb - pa
+  })
+  return list
 }
 
 function severityLabel(sev: string | null): string {
@@ -77,7 +151,7 @@ export default function AlertsRail({
   onlyForOverallCriticalSuppliers?: boolean
   riskDataAsOfIso?: string
 }) {
-  const [alerts, setAlerts] = useState<AlertRecord[]>([])
+  const [rawAlerts, setRawAlerts] = useState<AlertRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [, setTimeTick] = useState(0)
@@ -89,49 +163,63 @@ export default function AlertsRail({
 
   useEffect(() => {
     let cancel = false
-    queueMicrotask(() => { if (!cancel) setLoading(true) })
+    queueMicrotask(() => {
+      if (!cancel) setLoading(true)
+    })
     axios
       .get<{ alerts: AlertRecord[] }>(
         '/api/alerts?status=open&limit=10000&include_priority=1&severity=critical',
+        { timeout: 45_000 },
       )
       .then((r) => {
         if (cancel) return
-        let list = r.data.alerts ?? []
-        if (onlyForOverallCriticalSuppliers && supplierRowsById?.size) {
-          list = list.filter((a) => {
-            const sid = String(a.supplier_id || '').trim()
-            if (!sid) return false
-            return normOverallLv(supplierRowsById.get(sid)) === 'CRITICAL'
-          })
-        }
-        list.sort((a, b) => {
-          const pa = a.priority_score != null && !Number.isNaN(Number(a.priority_score)) ? Number(a.priority_score) : -1
-          const pb = b.priority_score != null && !Number.isNaN(Number(b.priority_score)) ? Number(b.priority_score) : -1
-          return pb - pa
-        })
-        setAlerts(list)
-        setExpandedId((cur) => (cur != null && !list.some((x) => x.id === cur) ? null : cur))
+        setRawAlerts(r.data.alerts ?? [])
       })
-      .catch(() => { if (!cancel) setAlerts([]) })
-      .finally(() => { if (!cancel) setLoading(false) })
-    return () => { cancel = true }
-  }, [refreshKey, onlyForOverallCriticalSuppliers, supplierRowsById])
+      .catch(() => {
+        if (!cancel) setRawAlerts([])
+      })
+      .finally(() => {
+        if (!cancel) setLoading(false)
+      })
+    return () => {
+      cancel = true
+    }
+  }, [refreshKey])
 
-  void openCount
+  const alerts = useMemo(
+    () => mergeCriticalRailAlerts(rawAlerts, supplierRowsById, Boolean(onlyForOverallCriticalSuppliers)),
+    [rawAlerts, onlyForOverallCriticalSuppliers, supplierRowsById],
+  )
+
+  const showFullCardLoading = loading && alerts.length === 0
+
+  useEffect(() => {
+    setExpandedId((cur) => (cur != null && !alerts.some((x) => x.id === cur) ? null : cur))
+  }, [alerts])
+
+  const headerCount = loading ? '—' : openCount != null ? openCount : alerts.length
 
   return (
     <section
       id="critical-alerts"
       className="scroll-mt-4 rounded-2xl border border-slate-200/90 bg-white shadow-[0_4px_24px_rgba(15,23,42,0.06)] overflow-hidden"
     >
-      <div className="flex items-center gap-3 border-b border-slate-100 px-5 py-4">
-        <h2 className="text-xs font-bold uppercase tracking-[0.18em] text-slate-800">Alerts</h2>
-        <span className="inline-flex min-h-5 min-w-5 items-center justify-center rounded-full bg-rose-600 px-1.5 text-[10px] font-bold tabular-nums text-white">
-          {loading ? '—' : alerts.length}
-        </span>
+      <div className="border-b border-slate-100 px-5 py-4">
+        <div className="flex items-center gap-3">
+          <h2 className="text-xs font-bold uppercase tracking-[0.18em] text-slate-800">Alerts</h2>
+          <span className="inline-flex min-h-5 min-w-5 items-center justify-center rounded-full bg-rose-600 px-1.5 text-[10px] font-bold tabular-nums text-white">
+            {headerCount}
+          </span>
+        </div>
+        <p className="mt-1 text-[10px] text-slate-500">
+          One row per overall CRITICAL supplier (rule-based alert when available, otherwise a placeholder).
+        </p>
+        {loading && alerts.length > 0 ? (
+          <p className="mt-1 text-[10px] text-slate-400">Updating rule-based alerts…</p>
+        ) : null}
       </div>
 
-      {loading ? (
+      {showFullCardLoading ? (
         <div className="px-5 py-8 text-center text-sm text-slate-400">Loading…</div>
       ) : alerts.length === 0 ? (
         <div className="px-5 py-8 text-center text-sm text-slate-400">No critical alerts.</div>
@@ -344,6 +432,23 @@ function AlertExpandedContent({
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
 
   const spend = numOrUndef(supplierRow?.spend_share_pct)
+
+  if (a.synthetic) {
+    return (
+      <div className="space-y-3">
+        <p className="text-xs leading-relaxed text-slate-600">{a.body}</p>
+        {supplierRow ? (
+          <p className="text-[11px] text-slate-500">
+            Overall{' '}
+            {supplierRow.overall_risk_score != null
+              ? `${Number(supplierRow.overall_risk_score).toFixed(1)}/100`
+              : '—'}{' '}
+            · open the alternates panel for ranked substitutes.
+          </p>
+        ) : null}
+      </div>
+    )
+  }
 
   return (
     <div className="space-y-4">

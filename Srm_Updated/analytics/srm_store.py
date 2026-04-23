@@ -509,16 +509,27 @@ def preferred_alternate_ids_for_focal(
     focal_supplier_id: str,
     *,
     limit: int = 50,
+    material_code: str | None = None,
 ) -> frozenset[str]:
     """
     Alternate supplier IDs the user saved for this focal (tracked_alternate_selections).
     Used to bump ranking toward previously accepted / pinned alternates.
+
+    When ``material_code`` is set, only rows for that code apply, plus rows stored with an
+    empty material_code (focal-wide pin). When unset, all tracked alternates for the focal apply.
     """
     rows = list_tracked_alternates_for_focal(srm_root, focal_supplier_id, limit=limit)
+    mc = (material_code or "").strip()
     out: set[str] = set()
     for r in rows:
         aid = str(r.get("alternate_supplier_id") or "").strip()
-        if aid:
+        if not aid:
+            continue
+        rmc = str(r.get("material_code") or "").strip()
+        if mc:
+            if rmc == mc or rmc == "":
+                out.add(aid)
+        else:
             out.add(aid)
     return frozenset(out)
 

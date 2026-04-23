@@ -87,9 +87,16 @@ def test_portfolio_summary_requires_llm(client):
         assert "summary" in r.get_json()
 
 
-def test_overview_auto_snapshot_when_enabled(client, monkeypatch):
-    monkeypatch.setenv("SRM_SNAPSHOT_ON_OVERVIEW_REFRESH", "1")
+def test_overview_auto_snapshot_on_refresh_by_default(client):
     r = client.get("/api/overview?refresh=1")
     assert r.status_code == 200
     j = r.get_json()
     assert "auto_snapshot" in (j.get("meta") or {})
+
+
+def test_overview_auto_snapshot_skipped_when_disabled(client, monkeypatch):
+    monkeypatch.setenv("SRM_DISABLE_SNAPSHOT_ON_OVERVIEW_REFRESH", "1")
+    r = client.get("/api/overview?refresh=1")
+    assert r.status_code == 200
+    j = r.get_json()
+    assert "auto_snapshot" not in (j.get("meta") or {})

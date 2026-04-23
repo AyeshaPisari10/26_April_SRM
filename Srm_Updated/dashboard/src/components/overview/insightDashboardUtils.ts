@@ -15,12 +15,12 @@ const FIN_BANDS: { k: keyof RiskDist; lo: number; hi: number }[] = [
   { k: 'CRITICAL', lo: 48, hi: 100.001 },
 ]
 
-/** Aligned with analytics/geopolitical_risk.py GEO_RISK_LEVELS */
+/** Aligned with analytics/geopolitical_risk.py GEO_RISK_LEVELS (fallback when level missing) */
 const GEO_BANDS: { k: keyof RiskDist; lo: number; hi: number }[] = [
-  { k: 'LOW', lo: 0, hi: 12 },
-  { k: 'MEDIUM', lo: 12, hi: 22 },
-  { k: 'HIGH', lo: 22, hi: 30 },
-  { k: 'CRITICAL', lo: 30, hi: 100.001 },
+  { k: 'LOW', lo: 0, hi: 22 },
+  { k: 'MEDIUM', lo: 22, hi: 32 },
+  { k: 'HIGH', lo: 32, hi: 46 },
+  { k: 'CRITICAL', lo: 46, hi: 100.001 },
 ]
 
 function levelFromScoreBands(score: number, bands: { k: keyof RiskDist; lo: number; hi: number }[]): keyof RiskDist {
