@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react'
+import { useState, useMemo, useEffect, useCallback, lazy, Suspense } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import axios from 'axios'
 import {
@@ -14,6 +14,11 @@ import RiskBarChart from '../components/RiskBarChart'
 import KpiPanel from '../components/KpiPanel'
 import MethodologyPanel from '../components/MethodologyPanel'
 import OverallWeightsPanel from '../components/OverallWeightsPanel'
+
+const SupplierRiskMap = lazy(async () => {
+  const m = await import('../components/RiskMap')
+  return { default: m.SupplierRiskMap }
+})
 import type {
   CascadeResponse,
   KpiComponentRow,
@@ -81,6 +86,433 @@ function normalizeLevel(raw: unknown): string {
 function numOrNull(v: unknown): number | null {
   if (v == null || Number.isNaN(Number(v))) return null
   return parseFloat(Number(v).toFixed(1))
+}
+
+const MAP_COLOR_METRICS: { id: RiskTypeId; label: string }[] = [
+  { id: 'overall', label: 'Overall' },
+  { id: 'performance', label: 'Operational' },
+  { id: 'financial', label: 'Financial' },
+  { id: 'geopolitical', label: 'Geopolitical' },
+  { id: 'dependency', label: 'Dependency' },
+]
+
+function MapLegendBar({ metricLabel }: { metricLabel: string }) {
+  const items: { l: string; c: string }[] = [
+    { l: 'CRITICAL', c: '#dc2626' },
+    { l: 'HIGH', c: '#ea580c' },
+    { l: 'MEDIUM', c: '#ca8a04' },
+    { l: 'LOW', c: '#16a34a' },
+  ]
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-indigo-100 bg-gradient-to-r from-violet-50/90 via-white to-sky-50/80 px-3 py-2 shadow-sm">
+      <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-900/80">
+        COLORS · {metricLabel}
+      </span>
+      {items.map((x) => (
+        <span key={x.l} className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-700">
+          <span className="inline-block h-3 w-3 shrink-0 rounded-full shadow ring-1 ring-white" style={{ backgroundColor: x.c }} />
+          {x.l}
+        </span>
+      ))}
+    </div>
+  )
+}
+
+function topCountryByAvg(rows: SupplierRow[], scoreKey: keyof SupplierRow): { country: string; avg: number; n: number } | null {
+  const m = new Map<string, { sum: number; n: number }>()
+  for (const r of rows) {
+    const co = String(r.country || 'Unknown').trim() || 'Unknown'
+    const v = r[scoreKey]
+    if (typeof v !== 'number' || Number.isNaN(v)) continue
+    const o = m.get(co) || { sum: 0, n: 0 }
+    o.sum += v
+    o.n += 1
+    m.set(co, o)
+  }
+  let best: { country: string; avg: number; n: number } | null = null
+  for (const [co, { sum, n }] of m) {
+    if (n === 0) continue
+    const avg = sum / n
+    if (!best || avg > best.avg) best = { country: co, avg, n }
+  }
+  return best
+}
+
+function countryFlagEmoji(country: string): string {
+  const c = String(country || '').toUpperCase().replace(/\s+/g, '_')
+  const m: Record<string, string> = {
+    CHINA: '🇨🇳', VIETNAM: '🇻🇳', INDONESIA: '🇮🇩', TAIWAN: '🇹🇼', KOREA: '🇰🇷', SOUTH_KOREA: '🇰🇷',
+    USA: '🇺🇸', INDIA: '🇮🇳', JAPAN: '🇯🇵', THAILAND: '🇹🇭', SWEDEN: '🇸🇪', UK: '🇬🇧',
+    UNITED_KINGDOM: '🇬🇧', BRAZIL: '🇧🇷', GERMANY: '🇩🇪', FRANCE: '🇫🇷', MEXICO: '🇲🇽', CANADA: '🇨🇦',
+  }
+  return m[c] ?? '🌍'
+}
+
+function OverallRiskMapExplorer({
+  filteredRows,
+  selSupplier,
+  onSelectSupplier,
+  overviewGeneratedAt,
+}: {
+  filteredRows: SupplierRow[]
+  selSupplier: string
+  onSelectSupplier: (supplierId: string) => void
+  overviewGeneratedAt?: string
+}) {
+  const [mapMetric, setMapMetric] = useState<RiskTypeId>('overall')
+  const [band, setBand] = useState('')
+  const [matCode, setMatCode] = useState('')
+  const [matClass, setMatClass] = useState('')
+  const [matSubclass, setMatSubclass] = useState('')
+  const [mapSupplier, setMapSupplier] = useState('')
+  const [showAllHot, setShowAllHot] = useState(false)
+  const [showAllCalm, setShowAllCalm] = useState(false)
+
+  const materialCodes = useMemo(() => {
+    const s = new Set<string>()
+    for (const r of filteredRows) {
+      for (const c of r.material_codes || []) {
+        if (c) s.add(String(c))
+      }
+    }
+    return Array.from(s).sort()
+  }, [filteredRows])
+  const classes = useMemo(() => {
+    const s = new Set<string>()
+    for (const r of filteredRows) {
+      for (const c of r.material_classes || []) if (c) s.add(String(c))
+    }
+    return Array.from(s).sort()
+  }, [filteredRows])
+  const subclasses = useMemo(() => {
+    const s = new Set<string>()
+    for (const r of filteredRows) {
+      for (const c of r.material_subclasses || []) if (c) s.add(String(c))
+    }
+    return Array.from(s).sort()
+  }, [filteredRows])
+
+  const mapRows = useMemo(() => {
+    let rows = filteredRows
+    if (band) {
+      const lk = LEVEL_FIELD[mapMetric]
+      rows = rows.filter((r) => normalizeLevel(r[lk]) === band)
+    }
+    if (matCode) rows = rows.filter((r) => r.material_codes?.includes(matCode))
+    if (matClass) rows = rows.filter((r) => r.material_classes?.includes(matClass))
+    if (matSubclass) rows = rows.filter((r) => r.material_subclasses?.includes(matSubclass))
+    if (mapSupplier) {
+      const ms = String(mapSupplier).trim()
+      rows = rows.filter((r) => String(r.supplier_id || '').trim() === ms)
+    }
+    return rows
+  }, [filteredRows, band, mapMetric, matCode, matClass, matSubclass, mapSupplier])
+
+  useEffect(() => {
+    setMapSupplier(selSupplier ? String(selSupplier).trim() : '')
+  }, [selSupplier])
+
+  const metricLabel = MAP_COLOR_METRICS.find((x) => x.id === mapMetric)?.label ?? 'Overall'
+
+  const kpiCounts = useMemo(() => {
+    const d = { total: mapRows.length, CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 }
+    for (const r of mapRows) {
+      const lv = normalizeLevel(r.overall_risk_level)
+      if (lv === 'CRITICAL') d.CRITICAL++
+      else if (lv === 'HIGH') d.HIGH++
+      else if (lv === 'MEDIUM') d.MEDIUM++
+      else if (lv === 'LOW') d.LOW++
+    }
+    return d
+  }, [mapRows])
+
+  const regionCards = useMemo(() => {
+    type Agg = {
+      country: string
+      n: number
+      sumOv: number
+      crit: number
+      high: number
+    }
+    const by = new Map<string, Agg>()
+    for (const r of mapRows) {
+      const c = String(r.country || 'Unknown').trim() || 'Unknown'
+      let a = by.get(c)
+      if (!a) {
+        a = { country: c, n: 0, sumOv: 0, crit: 0, high: 0 }
+        by.set(c, a)
+      }
+      a.n += 1
+      const ov = r.overall_risk_score
+      if (typeof ov === 'number' && !Number.isNaN(ov)) a.sumOv += ov
+      const lv = normalizeLevel(r.overall_risk_level)
+      if (lv === 'CRITICAL') a.crit += 1
+      if (lv === 'HIGH') a.high += 1
+    }
+    const list = Array.from(by.values()).filter((x) => x.n > 0)
+    const hotSorted = [...list].sort(
+      (a, b) => b.crit + b.high - (a.crit + a.high) || b.sumOv / b.n - a.sumOv / a.n,
+    )
+    const calmSorted = [...list].sort((a, b) => a.sumOv / a.n - b.sumOv / b.n)
+    const hot = hotSorted.slice(0, 4)
+    const calm = calmSorted.slice(0, 4)
+    const finHot = topCountryByAvg(mapRows, 'financial_risk_score')
+    const depHot = topCountryByAvg(mapRows, 'dependency_risk_score')
+    const perfHot = topCountryByAvg(mapRows, 'performance_risk_score')
+    const geoHot = topCountryByAvg(mapRows, 'geopolitical_risk_score')
+    return {
+      hot,
+      calm,
+      hotSorted,
+      calmSorted,
+      finHot,
+      depHot,
+      perfHot,
+      geoHot,
+      countryCount: list.length,
+    }
+  }, [mapRows])
+
+  const selCls =
+    'bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-800 shadow-sm focus:ring-2 focus:ring-blue-500 focus:outline-none'
+
+  const hotShow = showAllHot ? regionCards.hotSorted : regionCards.hot
+  const calmShow = showAllCalm ? regionCards.calmSorted : regionCards.calm
+
+  return (
+    <div className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_4px_24px_rgba(15,23,42,0.06)] space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <h2 className="text-lg font-bold tracking-tight text-slate-900">Supplier Risk Map</h2>
+        <div className="flex flex-wrap items-center gap-3">
+          {overviewGeneratedAt ? (
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              Last updated:{' '}
+              <span className="font-medium text-slate-700">
+                {new Date(overviewGeneratedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
+              </span>
+            </p>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <div className="rounded-xl border border-blue-100 bg-gradient-to-br from-blue-50 to-white p-3 text-center">
+          <p className="text-[9px] font-bold uppercase tracking-wider text-blue-800">Total suppliers</p>
+          <p className="text-2xl font-bold tabular-nums text-blue-950">{kpiCounts.total}</p>
+        </div>
+        <div className="rounded-xl border border-rose-100 bg-gradient-to-br from-rose-50 to-white p-3 text-center">
+          <p className="text-[9px] font-bold uppercase tracking-wider text-rose-800">Critical</p>
+          <p className="text-2xl font-bold tabular-nums text-rose-700">{kpiCounts.CRITICAL}</p>
+        </div>
+        <div className="rounded-xl border border-orange-100 bg-gradient-to-br from-orange-50 to-white p-3 text-center">
+          <p className="text-[9px] font-bold uppercase tracking-wider text-orange-900">High</p>
+          <p className="text-2xl font-bold tabular-nums text-orange-700">{kpiCounts.HIGH}</p>
+        </div>
+        <div className="rounded-xl border border-amber-100 bg-gradient-to-br from-amber-50 to-white p-3 text-center">
+          <p className="text-[9px] font-bold uppercase tracking-wider text-amber-900">Medium</p>
+          <p className="text-2xl font-bold tabular-nums text-amber-800">{kpiCounts.MEDIUM}</p>
+        </div>
+        <div className="rounded-xl border border-emerald-100 bg-gradient-to-br from-emerald-50 to-white p-3 text-center col-span-2 sm:col-span-1">
+          <p className="text-[9px] font-bold uppercase tracking-wider text-emerald-800">Low</p>
+          <p className="text-2xl font-bold tabular-nums text-emerald-800">{kpiCounts.LOW}</p>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-slate-100 bg-slate-50/50 px-3 py-2">
+        <MapLegendBar metricLabel={metricLabel.toUpperCase()} />
+      </div>
+
+      <div className="flex flex-nowrap gap-2 items-end overflow-x-auto pb-1 -mx-1 px-1">
+        <div className="flex flex-col gap-0.5 min-w-[118px] shrink-0">
+          <span className="text-[9px] font-bold uppercase text-slate-500">Color by pillar</span>
+          <select value={mapMetric} onChange={(e) => setMapMetric(e.target.value as RiskTypeId)} className={selCls}>
+            {MAP_COLOR_METRICS.map((o) => (
+              <option key={o.id} value={o.id}>{o.label}</option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-0.5 min-w-[108px] shrink-0">
+          <span className="text-[9px] font-bold uppercase text-slate-500">Risk band</span>
+          <select value={band} onChange={(e) => setBand(e.target.value)} className={selCls}>
+            <option value="">All levels</option>
+            {['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'].map((lv) => (
+              <option key={lv} value={lv}>{lv}</option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-0.5 min-w-[160px] shrink-0">
+          <span className="text-[9px] font-bold uppercase text-slate-500">Supplier</span>
+          <select
+            value={mapSupplier}
+            onChange={(e) => {
+              const v = e.target.value
+              setMapSupplier(v)
+              onSelectSupplier(v)
+            }}
+            className={selCls}
+          >
+            <option value="">All suppliers</option>
+            {filteredRows.map((r) => (
+              <option key={r.supplier_id} value={r.supplier_id}>
+                {r.supplier_id} — {r.supplier_name ?? ''}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-0.5 min-w-[118px] shrink-0">
+          <span className="text-[9px] font-bold uppercase text-slate-500">Material code</span>
+          <select value={matCode} onChange={(e) => setMatCode(e.target.value)} className={selCls}>
+            <option value="">All materials</option>
+            {materialCodes.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-0.5 min-w-[118px] shrink-0">
+          <span className="text-[9px] font-bold uppercase text-slate-500">Material class</span>
+          <select value={matClass} onChange={(e) => { setMatClass(e.target.value); setMatSubclass('') }} className={selCls}>
+            <option value="">All classes</option>
+            {classes.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-0.5 min-w-[118px] shrink-0">
+          <span className="text-[9px] font-bold uppercase text-slate-500">Subclass</span>
+          <select value={matSubclass} onChange={(e) => setMatSubclass(e.target.value)} className={selCls}>
+            <option value="">All subclasses</option>
+            {subclasses.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+        </div>
+        {(band || matCode || matClass || matSubclass || mapSupplier) ? (
+          <button
+            type="button"
+            onClick={() => {
+              setBand('')
+              setMatCode('')
+              setMatClass('')
+              setMatSubclass('')
+              setMapSupplier('')
+              onSelectSupplier('')
+            }}
+            className="shrink-0 text-xs text-blue-600 hover:underline font-semibold mb-0.5 whitespace-nowrap px-1"
+          >
+            Reset map filters
+          </button>
+        ) : null}
+      </div>
+
+      {regionCards.countryCount > 0 ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-2xl border border-rose-100 bg-gradient-to-br from-rose-50 via-white to-orange-50/40 p-4 shadow-sm">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-rose-800 mb-1 flex items-center gap-1.5">
+              <span aria-hidden>☀️</span> Most affected regions
+            </p>
+            <p className="text-[10px] text-rose-900/85 mb-3">By count of overall HIGH + CRITICAL suppliers in the current map set.</p>
+            <ul className="space-y-2 text-[12px] text-slate-800">
+              {hotShow.map((h) => (
+                <li key={h.country} className="flex gap-2">
+                  <span className="text-base leading-none">{countryFlagEmoji(h.country)}</span>
+                  <span>
+                    <span className="font-semibold">{h.country}</span>
+                    {' '}
+                    <span className="text-rose-700 tabular-nums">
+                      {h.crit} CRIT, {h.high} HIGH ({h.n} suppliers)
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {regionCards.hotSorted.length > 4 ? (
+              <button
+                type="button"
+                onClick={() => setShowAllHot(!showAllHot)}
+                className="mt-3 text-[11px] font-semibold text-rose-700 hover:underline"
+              >
+                {showAllHot ? 'Show less' : 'View full list →'}
+              </button>
+            ) : null}
+          </div>
+          <div className="rounded-2xl border border-emerald-100 bg-gradient-to-br from-emerald-50 via-white to-teal-50/40 p-4 shadow-sm">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-900 mb-1 flex items-center gap-1.5">
+              <span aria-hidden>🌿</span> Relatively calmer regions
+            </p>
+            <p className="text-[10px] text-emerald-900/85 mb-3">Lowest average overall risk among countries with suppliers on the map.</p>
+            <ul className="space-y-2 text-[12px] text-slate-800">
+              {calmShow.map((h) => (
+                <li key={h.country} className="flex gap-2">
+                  <span className="text-base leading-none">{countryFlagEmoji(h.country)}</span>
+                  <span>
+                    <span className="font-semibold">{h.country}</span>
+                    {' '}
+                    <span className="text-emerald-800 tabular-nums">
+                      Avg overall {h.n ? (h.sumOv / h.n).toFixed(1) : '—'} (n={h.n})
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {regionCards.calmSorted.length > 4 ? (
+              <button
+                type="button"
+                onClick={() => setShowAllCalm(!showAllCalm)}
+                className="mt-3 text-[11px] font-semibold text-emerald-800 hover:underline"
+              >
+                {showAllCalm ? 'Show less' : 'View full list →'}
+              </button>
+            ) : null}
+          </div>
+          <div className="md:col-span-2 rounded-2xl border border-violet-100 bg-gradient-to-r from-violet-50/90 to-indigo-50/60 p-4 shadow-sm">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-violet-950 mb-2 flex items-center gap-1.5">
+              <span aria-hidden>🎯</span> Pillar hotspots (highest country average)
+            </p>
+            <div className="flex flex-wrap gap-2 text-[10px]">
+              {regionCards.perfHot ? (
+                <span className="rounded-full bg-blue-100 px-3 py-1.5 font-semibold text-blue-950 shadow-sm">
+                  Operational: {regionCards.perfHot.country} ({regionCards.perfHot.avg.toFixed(1)})
+                </span>
+              ) : null}
+              {regionCards.finHot ? (
+                <span className="rounded-full bg-purple-100 px-3 py-1.5 font-semibold text-purple-950 shadow-sm">
+                  Financial: {regionCards.finHot.country} ({regionCards.finHot.avg.toFixed(1)})
+                </span>
+              ) : null}
+              {regionCards.depHot ? (
+                <span className="rounded-full bg-red-100 px-3 py-1.5 font-semibold text-red-950 shadow-sm">
+                  Dependency: {regionCards.depHot.country} ({regionCards.depHot.avg.toFixed(1)})
+                </span>
+              ) : null}
+              {regionCards.geoHot ? (
+                <span className="rounded-full bg-amber-100 px-3 py-1.5 font-semibold text-amber-950 shadow-sm">
+                  Geopolitical: {regionCards.geoHot.country} ({regionCards.geoHot.avg.toFixed(1)})
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-slate-400">No rows match the current map filters.</p>
+      )}
+
+      <Suspense
+        fallback={
+          <div className="flex h-[380px] items-center justify-center rounded-xl bg-slate-50 text-sm text-slate-500">
+            Loading map…
+          </div>
+        }
+      >
+        <SupplierRiskMap
+          rows={mapRows}
+          mapMetric={mapMetric}
+          height={380}
+          highlightSupplierId={selSupplier || mapSupplier}
+          cornerLegend
+        />
+      </Suspense>
+    </div>
+  )
 }
 
 /* kpiHelpText removed — verbose descriptions cleared from UI */
@@ -338,7 +770,13 @@ export default function AnalysisTab({
       <div className="flex items-center gap-3 flex-wrap bg-white border border-gray-200 rounded-xl p-3 shadow-sm">
         <Select
           value={selCountry}
-          onChange={(v) => { setSelCountry(v); setSelSupplier(''); setLiveResult(null) }}
+          onChange={(v) => {
+            setSelCountry(v)
+            setSelSupplier('')
+            setSelMaterialClass('')
+            setSelMaterialSubclass('')
+            setLiveResult(null)
+          }}
           placeholder="All countries"
           options={countriesOpts.map((c) => ({ v: c, l: c }))}
         />
@@ -391,6 +829,15 @@ export default function AnalysisTab({
           </button>
         )}
       </div>
+
+      {riskType === 'overall' && (
+        <OverallRiskMapExplorer
+          filteredRows={filteredRows}
+          selSupplier={selSupplier}
+          onSelectSupplier={(id) => { setSelSupplier(id); setLiveResult(null) }}
+          overviewGeneratedAt={overview?.meta?.overview_generated_at}
+        />
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <Stat label="Suppliers matching filters" value={filteredRows.length} />
@@ -636,6 +1083,42 @@ function buildKpiTrendPointFromRows(
   return out
 }
 
+/** Average numeric snapshot fields by calendar day (UTC date prefix of captured_at). */
+function aggregateNumericSeriesByDay(
+  points: Record<string, unknown>[],
+  keys: string[],
+): Record<string, unknown>[] {
+  type Agg = { sums: Record<string, number>; counts: Record<string, number> }
+  const byDay = new Map<string, Agg>()
+  for (const pt of points) {
+    const ca = String(pt.captured_at || '')
+    const day = ca.slice(0, 10)
+    if (day.length < 10 || day[4] !== '-') continue
+    let agg = byDay.get(day)
+    if (!agg) {
+      agg = { sums: {}, counts: {} }
+      byDay.set(day, agg)
+    }
+    for (const key of keys) {
+      const v = pt[key]
+      if (typeof v === 'number' && !Number.isNaN(v)) {
+        agg.sums[key] = (agg.sums[key] || 0) + v
+        agg.counts[key] = (agg.counts[key] || 0) + 1
+      }
+    }
+  }
+  return Array.from(byDay.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([day, agg]) => {
+      const row: Record<string, unknown> = { t: day, day }
+      for (const key of keys) {
+        const c = agg.counts[key] || 0
+        row[key] = c > 0 ? Math.round((agg.sums[key] / c) * 1000) / 1000 : null
+      }
+      return row
+    })
+}
+
 function PillarKpiTrend({
   riskType,
   snapshotRevision,
@@ -653,6 +1136,8 @@ function PillarKpiTrend({
   const [pillarData, setPillarData] = useState<Record<string, unknown>[]>([])
   const [kpiData, setKpiData] = useState<Record<string, unknown>[]>([])
   const [trendNote, setTrendNote] = useState<string | null>(null)
+  const [pillarView, setPillarView] = useState<'snapshot' | 'daily'>('snapshot')
+  const [kpiView, setKpiView] = useState<'snapshot' | 'daily'>('snapshot')
 
   const kpiKeys = PILLAR_TREND_KEYS[riskType]
   const subKpiDefs = PILLAR_SUB_KPIS[riskType]
@@ -718,6 +1203,11 @@ function PillarKpiTrend({
     })
   }, [riskType, snapshotRevision, alertsRefreshKey, trendFallbackRows])
 
+  useEffect(() => {
+    setPillarView('snapshot')
+    setKpiView('snapshot')
+  }, [riskType])
+
   const hasPillarData = pillarData.length > 0 && pillarData.some((pt) =>
     kpiKeys.some((k) => {
       const v = pt[k.key]
@@ -754,6 +1244,17 @@ function PillarKpiTrend({
     return entry
   })
 
+  const pillarKeysForDay = kpiKeys.map((k) => k.key)
+  const pillarByDay = aggregateNumericSeriesByDay(pillarData, pillarKeysForDay)
+  const pillarDayChartData = pillarByDay.map((row) => {
+    const entry: Record<string, unknown> = { t: String(row.t || '').slice(5) }
+    for (const k of kpiKeys) {
+      entry[k.key] = typeof row[k.key] === 'number' ? Number((row[k.key] as number).toFixed(2)) : null
+    }
+    return entry
+  })
+  const showDailyPillar = pillarByDay.length > 0 && pillarData.length >= 2
+
   const kpiChartData = kpiData.map((pt) => {
     const t = String(pt.captured_at || '').slice(0, 16).replace('T', ' ')
     const entry: Record<string, unknown> = { t }
@@ -764,15 +1265,51 @@ function PillarKpiTrend({
     return entry
   })
 
+  const kpiAvgKeys = subKpiDefs.map((d) => `avg_${d.key}`)
+  const kpiByDay = aggregateNumericSeriesByDay(kpiData, kpiAvgKeys)
+  const kpiDayChartData = kpiByDay.map((row) => {
+    const entry: Record<string, unknown> = { t: String(row.t || '').slice(5) }
+    for (const d of subKpiDefs) {
+      const ak = `avg_${d.key}`
+      entry[ak] = typeof row[ak] === 'number' ? Number((row[ak] as number).toFixed(2)) : null
+    }
+    return entry
+  })
+  const showDailyKpi = subKpiDefs.length > 0 && kpiByDay.length > 0 && kpiData.length >= 2
+
+  const pillarChartMode: 'snapshot' | 'daily' = showDailyPillar && pillarView === 'daily' ? 'daily' : 'snapshot'
+  const pillarSeriesData = pillarChartMode === 'daily' ? pillarDayChartData : pillarChartData
+  const kpiChartMode: 'snapshot' | 'daily' = showDailyKpi && kpiView === 'daily' ? 'daily' : 'snapshot'
+  const kpiSeriesData = kpiChartMode === 'daily' ? kpiDayChartData : kpiChartData
+
   return (
     <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-sm space-y-4">
       <div>
-        <h3 className="text-sm font-semibold text-gray-500 mb-1 uppercase tracking-wider">Pillar Score Trend</h3>
+        <div className="flex flex-wrap items-start justify-between gap-2 mb-1">
+          <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider">Pillar Score Trend</h3>
+          {showDailyPillar ? (
+            <label className="flex items-center gap-2 text-[10px] text-slate-600">
+              <span className="font-bold uppercase tracking-wider text-slate-500">View</span>
+              <select
+                value={pillarView}
+                onChange={(e) => setPillarView(e.target.value as 'snapshot' | 'daily')}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 shadow-sm"
+              >
+                <option value="snapshot">Time-based (each batch)</option>
+                <option value="daily">Daily average</option>
+              </select>
+            </label>
+          ) : null}
+        </div>
         {trendNote ? (
           <p className="text-[10px] text-amber-900/85 mb-2 leading-snug">{trendNote}</p>
         ) : null}
         <p className="text-[10px] text-slate-400 mb-2">
-          {pillarData.length === 1 ? 'Today\u2019s snapshot' : `${pillarData.length} snapshots`}
+          {pillarChartMode === 'daily'
+            ? `Daily average — ${pillarByDay.length} day(s) (mm-dd UTC). When several batches ran the same day, values are the mean of those batch averages.`
+            : pillarData.length === 1
+              ? 'Today\u2019s snapshot'
+              : `${pillarData.length} snapshots`}
         </p>
         <div className="flex flex-wrap gap-x-3 gap-y-1 mb-2">
           {kpiKeys.map((k) => (
@@ -782,39 +1319,57 @@ function PillarKpiTrend({
             </span>
           ))}
         </div>
-        {hasPillarData && pillarData.length >= 2 ? (
+        {hasPillarData && pillarData.length >= 1 ? (
           <ResponsiveContainer width="100%" height={180}>
-            <LineChart data={pillarChartData} margin={{ top: 4, right: 12, bottom: 4, left: 0 }}>
+            <LineChart data={pillarSeriesData} margin={{ top: 4, right: 12, bottom: 4, left: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-              <XAxis dataKey="t" tick={{ fontSize: 9 }} tickFormatter={(v: string) => (v ? v.slice(5, 11) : '')} />
+              <XAxis
+                dataKey="t"
+                tick={{ fontSize: 9 }}
+                tickFormatter={(v: string) =>
+                  pillarChartMode === 'daily' ? String(v || '').trim() : (v ? v.slice(5, 11).trim() : '')}
+              />
               <YAxis tick={{ fontSize: 9 }} domain={[0, 'auto']} width={28} />
               <Tooltip contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #e2e8f0' }} />
               {kpiKeys.map((k) => (
-                <Line key={k.key} dataKey={k.key} name={k.label} stroke={k.color} strokeWidth={2} dot={pillarData.length <= 10} connectNulls />
+                <Line
+                  key={pillarChartMode === 'daily' ? `d-${k.key}` : k.key}
+                  dataKey={k.key}
+                  name={k.label}
+                  stroke={k.color}
+                  strokeWidth={2}
+                  strokeDasharray={pillarChartMode === 'daily' ? '6 3' : undefined}
+                  dot={pillarChartMode === 'daily' ? pillarByDay.length <= 14 : pillarData.length <= 10}
+                  connectNulls
+                />
               ))}
             </LineChart>
           </ResponsiveContainer>
-        ) : hasPillarData ? (
-          <div className="grid grid-cols-2 gap-2">
-            {kpiKeys.map((k) => {
-              const v = pillarData[0]?.[k.key]
-              const num = typeof v === 'number' ? v.toFixed(1) : '—'
-              return (
-                <div key={k.key} className="rounded-lg border border-slate-100 bg-slate-50/80 p-2">
-                  <p className="text-[10px] text-slate-500">{k.label}</p>
-                  <p className="text-base font-bold tabular-nums" style={{ color: k.color }}>{num}</p>
-                </div>
-              )
-            })}
-          </div>
         ) : null}
       </div>
 
       {subKpiDefs.length > 0 && (
         <div className="border-t border-slate-100 pt-3">
-          <h3 className="text-sm font-semibold text-gray-500 mb-1 uppercase tracking-wider">Sub-KPI Trend</h3>
+          <div className="flex flex-wrap items-start justify-between gap-2 mb-1">
+            <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider">Sub-KPI Trend</h3>
+            {showDailyKpi ? (
+              <label className="flex items-center gap-2 text-[10px] text-slate-600">
+                <span className="font-bold uppercase tracking-wider text-slate-500">View</span>
+                <select
+                  value={kpiView}
+                  onChange={(e) => setKpiView(e.target.value as 'snapshot' | 'daily')}
+                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 shadow-sm"
+                >
+                  <option value="snapshot">Time-based (each batch)</option>
+                  <option value="daily">Daily average</option>
+                </select>
+              </label>
+            ) : null}
+          </div>
           <p className="text-[10px] text-slate-400 mb-2">
-            Individual risk factors stored per snapshot
+            {kpiChartMode === 'daily'
+              ? 'Mean of stored sub-KPI averages per calendar day (mm-dd UTC).'
+              : 'Individual risk factors stored per snapshot'}
           </p>
           <div className="flex flex-wrap gap-x-3 gap-y-1 mb-2">
             {subKpiDefs.map((d) => (
@@ -824,15 +1379,29 @@ function PillarKpiTrend({
               </span>
             ))}
           </div>
-          {hasKpiData && kpiData.length >= 2 ? (
+          {hasKpiData && kpiData.length >= 1 ? (
             <ResponsiveContainer width="100%" height={180}>
-              <LineChart data={kpiChartData} margin={{ top: 4, right: 12, bottom: 4, left: 0 }}>
+              <LineChart data={kpiSeriesData} margin={{ top: 4, right: 12, bottom: 4, left: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="t" tick={{ fontSize: 9 }} tickFormatter={(v: string) => (v ? v.slice(5, 11) : '')} />
+                <XAxis
+                  dataKey="t"
+                  tick={{ fontSize: 9 }}
+                  tickFormatter={(v: string) =>
+                    kpiChartMode === 'daily' ? String(v || '').trim() : (v ? v.slice(5, 11).trim() : '')}
+                />
                 <YAxis tick={{ fontSize: 9 }} domain={[0, 'auto']} width={28} />
                 <Tooltip contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #e2e8f0' }} />
                 {subKpiDefs.map((d) => (
-                  <Line key={d.key} dataKey={`avg_${d.key}`} name={d.label} stroke={d.color} strokeWidth={2} dot={kpiData.length <= 10} connectNulls />
+                  <Line
+                    key={kpiChartMode === 'daily' ? `kd-${d.key}` : d.key}
+                    dataKey={`avg_${d.key}`}
+                    name={d.label}
+                    stroke={d.color}
+                    strokeWidth={2}
+                    strokeDasharray={kpiChartMode === 'daily' ? '6 3' : undefined}
+                    dot={kpiChartMode === 'daily' ? kpiByDay.length <= 14 : kpiData.length <= 10}
+                    connectNulls
+                  />
                 ))}
               </LineChart>
             </ResponsiveContainer>

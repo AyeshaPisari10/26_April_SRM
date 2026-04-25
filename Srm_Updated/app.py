@@ -874,8 +874,36 @@ def _build_overview(
         material_subclasses=("material_subclass", lambda x: list(x.dropna().unique())),
     ).to_dict(orient="index")
 
+    sm_df = engine.supplier_master
+    geo_by_sid: dict[str, tuple[float, float]] = {}
+    _lat_pair = None
+    for _la, _lo in (("latitude", "longitude"), ("lat", "lon"), ("supplier_latitude", "supplier_longitude")):
+        if _la in sm_df.columns and _lo in sm_df.columns:
+            _lat_pair = (_la, _lo)
+            break
+    if _lat_pair:
+        _la, _lo = _lat_pair
+        for _, sr in sm_df.iterrows():
+            _sid = str(sr.get("supplier_id", "")).strip()
+            if not _sid:
+                continue
+            try:
+                if pd.isna(sr.get(_la)) or pd.isna(sr.get(_lo)):
+                    continue
+                _latf = float(sr[_la])
+                _lonf = float(sr[_lo])
+                if math.isfinite(_latf) and math.isfinite(_lonf):
+                    geo_by_sid[_sid] = (_latf, _lonf)
+            except (TypeError, ValueError):
+                pass
+
     for row in rows:
         sid = row["supplier_id"]
+        row["latitude"] = None
+        row["longitude"] = None
+        _gg = geo_by_sid.get(str(sid))
+        if _gg:
+            row["latitude"], row["longitude"] = _gg[0], _gg[1]
         if sid in sup_mats:
             row["material_codes"] = sup_mats[sid]["materials"]
             row["material_classes"] = sup_mats[sid]["material_classes"]
@@ -1163,6 +1191,50 @@ def supplier_kpis(supplier_id):
     return jsonify({
         "performance": perf,
         "dependency": dep,
+    })
+
+
+@app.route("/api/supplier/<supplier_id>/po_forward_looking")
+def supplier_po_forward_looking(supplier_id: str):
+    """
+    PO lines for this supplier with po_due_date in [today, today + months] (forward window).
+    Uses enriched PO table; po_value summed from dataset.
+    """
+    sid = str(supplier_id).strip()
+    if not sid:
+        return jsonify({"error": "supplier_id required"}), 400
+    try:
+        months = max(1, min(int(request.args.get("months", 6) or 6), 36))
+    except (TypeError, ValueError):
+        months = 6
+    po = engine._enriched_po
+    if po is None or len(po) == 0:
+        return jsonify({"supplier_id": sid, "months": months, "line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0})
+    sub = po[po["supplier_id"].astype(str) == sid].copy()
+    if sub.empty:
+        return jsonify({"supplier_id": sid, "months": months, "line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0})
+    if "po_due_date" not in sub.columns:
+        return jsonify({"supplier_id": sid, "months": months, "line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0, "note": "no_po_due_date"})
+    due = pd.to_datetime(sub["po_due_date"], errors="coerce")
+    now = pd.Timestamp.now(tz=timezone.utc).normalize().tz_localize(None)
+    end = now + pd.DateOffset(months=months)
+    mask = due.notna() & (due >= now) & (due <= end)
+    win = sub.loc[mask]
+    line_count = int(len(win))
+    po_nums = win.get("po_number")
+    distinct_po = int(po_nums.nunique()) if po_nums is not None and len(po_nums) else 0
+    vals = pd.to_numeric(win.get("po_value"), errors="coerce") if "po_value" in win.columns else pd.Series(dtype=float)
+    total_val = float(vals.sum()) if len(vals) else 0.0
+    if math.isnan(total_val):
+        total_val = 0.0
+    return jsonify({
+        "supplier_id": sid,
+        "months": months,
+        "window_start": now.isoformat(),
+        "window_end": end.isoformat(),
+        "line_count": line_count,
+        "distinct_po_count": distinct_po,
+        "total_po_value": round(total_val, 2),
     })
 
 

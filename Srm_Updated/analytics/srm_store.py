@@ -1163,6 +1163,45 @@ def snapshot_portfolio_trend(
             conn.close()
 
 
+def snapshot_portfolio_trend_for_calendar_day(srm_root: Path, ymd: str) -> list[dict[str, Any]]:
+    """
+    All snapshot batches whose captured_at date prefix matches YYYY-MM-DD (UTC string prefix match).
+    """
+    day = str(ymd).strip()[:10]
+    if len(day) != 10 or day[4] != "-" or day[7] != "-":
+        return []
+    path = db_path(srm_root)
+    with _lock:
+        conn = _connect(path)
+        try:
+            cur = conn.execute(
+                """
+                SELECT
+                    captured_at,
+                    source,
+                    COUNT(*) AS supplier_count,
+                    AVG(overall_score) AS avg_overall,
+                    AVG(performance_score) AS avg_performance,
+                    AVG(financial_score) AS avg_financial,
+                    AVG(geo_score) AS avg_geo,
+                    AVG(dependency_score) AS avg_dependency
+                FROM risk_snapshots
+                GROUP BY captured_at, source
+                HAVING substr(captured_at, 1, 10) = ?
+                ORDER BY captured_at DESC
+                """,
+                (day,),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+            for r in rows:
+                for k in ("avg_overall", "avg_performance", "avg_financial", "avg_geo", "avg_dependency"):
+                    if r.get(k) is not None:
+                        r[k] = round(float(r[k]), 4)
+            return rows
+        finally:
+            conn.close()
+
+
 def _cohort_rank_counts(scores: list[float], *, critical_n: int, high_n: int) -> dict[str, int]:
     """Match dashboard cohort policy: top critical_n scores → CRITICAL, next high_n → HIGH, rest split LOW/MEDIUM."""
     vals = sorted(

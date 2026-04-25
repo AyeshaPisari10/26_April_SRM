@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import type { AlertRecord } from '../../types/api'
 import type { SupplierRow } from '../../types/overview'
@@ -116,6 +116,7 @@ export default function AlternateSuppliersTable({
   const [rankingRefresh, setRankingRefresh] = useState(0)
   const [acceptingId, setAcceptingId] = useState<string | null>(null)
   const [acceptNotice, setAcceptNotice] = useState<string | null>(null)
+  const silentAlternatesRefetch = useRef(false)
 
   const mcKey = normalizeMaterialCode(materialCode)
 
@@ -141,8 +142,12 @@ export default function AlternateSuppliersTable({
   useEffect(() => {
     if (!focalSupplierId) { setRows([]); return }
     let cancel = false
-    setLoading(true)
-    setErr(null)
+    const silent = silentAlternatesRefetch.current
+    silentAlternatesRefetch.current = false
+    if (!silent) {
+      setLoading(true)
+      setErr(null)
+    }
     const params = new URLSearchParams()
     params.set('full_pipeline', '1')
     params.set('limit', '200')
@@ -244,6 +249,7 @@ export default function AlternateSuppliersTable({
       .then(() => {
         setAcceptNotice('Preference saved. This alternate is boosted in future rankings for this focal supplier.')
         loadTracked()
+        silentAlternatesRefetch.current = true
         setRankingRefresh((n) => n + 1)
       })
       .catch((e) => {
@@ -439,24 +445,20 @@ export default function AlternateSuppliersTable({
 
                     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2 border-t border-slate-100">
                       <p className="text-[11px] text-slate-500 leading-snug max-w-xl">
-                        Accepting stores your choice in the workspace database and boosts this alternate in ranked lists
-                        and AI sourcing context for this focal supplier
-                        {mcKey ? ` (material ${mcKey})` : ''}.
+                        Accept solution records this alternate in SQLite for this focal supplier
+                        {mcKey ? ` (material ${mcKey})` : ''}. Ranked lists and AI context use saved preferences; you can
+                        accept again to refresh the stored note or add other alternates.
                       </p>
                       <button
                         type="button"
-                        disabled={Boolean(acceptingId) || savedHere}
+                        disabled={acceptingId !== null}
                         onClick={() => handleAcceptSolution(sid)}
-                        className={`shrink-0 rounded-lg px-4 py-2 text-sm font-semibold transition-colors ${
-                          savedHere
-                            ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
-                            : 'bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60'
-                        }`}
+                        className="shrink-0 rounded-lg px-4 py-2 text-sm font-semibold transition-colors bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60"
                       >
-                        {savedHere
-                          ? 'Accepted'
-                          : acceptingId === sid
-                            ? 'Saving…'
+                        {acceptingId === sid
+                          ? 'Saving…'
+                          : savedHere
+                            ? 'Accept again / update'
                             : 'Accept solution'}
                       </button>
                     </div>

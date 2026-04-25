@@ -245,7 +245,13 @@ def _build_auto_description(
     tm = srm_store.supplier_snapshot_trend_metrics(srm_root, sid, limit_points=30) if sid else {}
     trend_one, trend_detail = _trend_narrative(tm)
 
-    overall = vars_.get("overall")
+    row_ov = None
+    try:
+        if row.get("overall_risk_score") is not None:
+            row_ov = float(row["overall_risk_score"])
+    except (TypeError, ValueError):
+        row_ov = None
+    overall = row_ov if row_ov is not None else vars_.get("overall")
     dom = _dominant_pillar(vars_)
 
     # Build pillar breakdown

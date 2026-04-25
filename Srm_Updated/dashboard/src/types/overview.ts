@@ -20,6 +20,10 @@ export interface SupplierRow {
   material_codes?: string[]
   material_classes?: string[]
   material_subclasses?: string[]
+  /** Present when supplier_master includes latitude/longitude (or lat/lon). */
+  latitude?: number | null
+  longitude?: number | null
+  spend_share_pct?: number | null
 }
 
 export interface OverviewMeta {

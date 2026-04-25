@@ -1,6 +1,6 @@
 import { memo, useMemo, useState } from 'react'
 import { MapContainer, TileLayer, CircleMarker, Tooltip } from 'react-leaflet'
-import type { CountryAggRow, MapMetricId } from '../types/overview'
+import type { CountryAggRow, MapMetricId, SupplierRow } from '../types/overview'
 
 const COUNTRY_COORDS: Record<string, [number, number]> = {
   CHINA: [35.8, 104.1],
@@ -57,7 +57,7 @@ const COUNTRY_COORDS: Record<string, [number, number]> = {
   UNKNOWN: [15, 0],
 }
 
-function coordsForCountry(name: string): [number, number] | undefined {
+export function coordsForCountry(name: string): [number, number] | undefined {
   const k = name.toUpperCase().replace(/\s+/g, '_')
   if (COUNTRY_COORDS[k]) return COUNTRY_COORDS[k]
   const compact = k.replace(/[^A-Z0-9]/g, '_')
@@ -75,7 +75,7 @@ const METRIC_LABELS: Record<MapMetricId, string> = {
 
 const NO_DATA_COLOR = '#94a3b8'
 
-function riskColor(score: number | null): string {
+export function riskColor(score: number | null): string {
   if (score == null || Number.isNaN(score)) return NO_DATA_COLOR
   if (score >= 55) return '#dc2626'
   if (score >= 35) return '#ea580c'
@@ -83,7 +83,7 @@ function riskColor(score: number | null): string {
   return '#16a34a'
 }
 
-function riskLevelFromScore(score: number | null): string {
+export function riskLevelFromScore(score: number | null): string {
   if (score == null || Number.isNaN(score)) return ''
   if (score >= 55) return 'CRITICAL'
   if (score >= 35) return 'HIGH'
@@ -155,7 +155,7 @@ function RiskMap({
       center={[20, 80]}
       zoom={2}
       minZoom={2}
-      maxZoom={6}
+      maxZoom={12}
       scrollWheelZoom
       style={{ height: `${height}px`, width: '100%', borderRadius: '12px' }}
       attributionControl={false}
@@ -203,5 +203,195 @@ function RiskMap({
     </MapContainer>
   )
 }
+
+function numOrNull(v: unknown): number | null {
+  if (v == null || v === '') return null
+  const n = Number(v)
+  return Number.isNaN(n) ? null : n
+}
+
+function jitterLatLng(base: [number, number], seed: string): [number, number] {
+  let h = 0
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0
+  const u1 = ((h >>> 0) % 1000) / 1000 - 0.5
+  const u2 = (((h / 1000) >>> 0) % 1000) / 1000 - 0.5
+  return [base[0] + u1 * 2.8, base[1] + u2 * 2.8]
+}
+
+function pickSupplierScore(r: SupplierRow, mapMetric: MapMetricId): number | null {
+  switch (mapMetric) {
+    case 'overall':
+      return numOrNull(r.overall_risk_score)
+    case 'performance':
+      return numOrNull(r.performance_risk_score)
+    case 'financial':
+      return numOrNull(r.financial_risk_score)
+    case 'geopolitical':
+      return numOrNull(r.geopolitical_risk_score)
+    case 'dependency':
+      return numOrNull(r.dependency_risk_score)
+    default:
+      return numOrNull(r.overall_risk_score)
+  }
+}
+
+function pickSupplierLevel(r: SupplierRow, mapMetric: MapMetricId): string {
+  switch (mapMetric) {
+    case 'overall':
+      return String(r.overall_risk_level || '').toUpperCase()
+    case 'performance':
+      return String(r.performance_risk_level || '').toUpperCase()
+    case 'financial':
+      return String(r.financial_risk_level || '').toUpperCase()
+    case 'geopolitical':
+      return String(r.geopolitical_risk_level || '').toUpperCase()
+    case 'dependency':
+      return String(r.dependency_risk_level || '').toUpperCase()
+    default:
+      return ''
+  }
+}
+
+function markerColor(level: string, score: number | null): string {
+  const u = level.trim().toUpperCase()
+  if (u === 'CRITICAL') return '#dc2626'
+  if (u === 'HIGH') return '#ea580c'
+  if (u === 'MEDIUM') return '#ca8a04'
+  if (u === 'LOW') return '#16a34a'
+  return riskColor(score)
+}
+
+type SupplierMarker = {
+  supplier_id: string
+  lat: number
+  lng: number
+  score: number | null
+  level: string
+  name: string
+  country: string
+}
+
+export const SupplierRiskMap = memo(function SupplierRiskMap({
+  rows,
+  mapMetric = 'overall',
+  height = 340,
+  highlightSupplierId = '',
+  cornerLegend = true,
+}: {
+  rows: SupplierRow[]
+  mapMetric?: MapMetricId
+  height?: number
+  highlightSupplierId?: string
+  cornerLegend?: boolean
+}) {
+  const [hovered, setHovered] = useState<string | null>(null)
+  const label = METRIC_LABELS[mapMetric] ?? METRIC_LABELS.overall
+
+  const markers = useMemo((): SupplierMarker[] => {
+    const out: SupplierMarker[] = []
+    for (const r of rows) {
+      const sid = String(r.supplier_id || '').trim()
+      if (!sid) continue
+      const latN = numOrNull(r.latitude)
+      const lonN = numOrNull(r.longitude)
+      let lat: number
+      let lng: number
+      if (latN != null && lonN != null) {
+        lat = latN
+        lng = lonN
+      } else {
+        const c = coordsForCountry(String(r.country || ''))
+        if (!c) continue
+        ;[lat, lng] = jitterLatLng(c, sid)
+      }
+      const score = pickSupplierScore(r, mapMetric)
+      const level = pickSupplierLevel(r, mapMetric) || (score != null ? riskLevelFromScore(score) : '')
+      out.push({
+        supplier_id: sid,
+        lat,
+        lng,
+        score,
+        level,
+        name: String(r.supplier_name || sid),
+        country: String(r.country || ''),
+      })
+    }
+    return out
+  }, [rows, mapMetric])
+
+  if (markers.length === 0) {
+    return (
+      <div
+        className="flex h-full min-h-[120px] items-center justify-center rounded-xl bg-slate-50 px-3 text-center text-[11px] text-slate-500"
+        style={{ height: `${height}px` }}
+      >
+        No suppliers with a mappable location in the current filters (add coordinates in supplier master or check country).
+      </div>
+    )
+  }
+
+  return (
+    <div className="relative rounded-xl overflow-hidden border border-slate-200/80 shadow-inner">
+      <MapContainer
+        center={[15, 95]}
+        zoom={2}
+        minZoom={2}
+        maxZoom={12}
+        scrollWheelZoom
+        style={{ height: `${height}px`, width: '100%', borderRadius: '12px' }}
+        attributionControl={false}
+      >
+          <TileLayer url="https://{s}.basemaps.cartocdn.com/light_nolabels/{z}/{x}/{y}{r}.png" />
+        {markers.map((m) => {
+          const color = markerColor(m.level, m.score)
+          const isHi = highlightSupplierId && highlightSupplierId === m.supplier_id
+          const isHov = hovered === m.supplier_id
+          const active = isHi || isHov
+          const dotR = 6
+          return (
+            <CircleMarker
+              key={m.supplier_id}
+              center={[m.lat, m.lng]}
+              radius={dotR}
+              pathOptions={{
+                fillColor: color,
+                fillOpacity: active ? 0.9 : 0.72,
+                color: active ? '#2563eb' : color,
+                weight: active ? 3 : 1.2,
+                opacity: 0.95,
+              }}
+              eventHandlers={{
+                mouseover: () => setHovered(m.supplier_id),
+                mouseout: () => setHovered(null),
+              }}
+            >
+              <Tooltip direction="top" offset={[0, -dotR]} opacity={1} className="!bg-white !text-gray-800 !border !border-blue-200 !shadow-lg !rounded-lg !px-3 !py-2">
+                <div className="font-bold text-[#0a1a3a] text-sm font-mono">{m.supplier_id}</div>
+                <div className="text-[11px] text-gray-600 mt-0.5 line-clamp-2">{m.name}</div>
+                <div className="text-xs text-gray-600 mt-1">
+                  <span className="text-blue-700 font-semibold">{label}:</span>{' '}
+                  <b>{m.score != null ? m.score.toFixed(1) : '—'}</b>
+                  {m.level ? <span className="text-gray-500"> ({m.level})</span> : null}
+                </div>
+                {m.country ? <div className="text-[10px] text-gray-500 mt-0.5">{m.country}</div> : null}
+              </Tooltip>
+            </CircleMarker>
+          )
+        })}
+      </MapContainer>
+      {cornerLegend ? (
+        <div className="pointer-events-none absolute bottom-3 right-3 rounded-lg border border-slate-200 bg-white/95 px-3 py-2 shadow-md backdrop-blur-sm">
+          <p className="text-[9px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">Risk level</p>
+          <div className="space-y-1 text-[10px] font-medium text-slate-700">
+            <div className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-[#dc2626]" /> Critical</div>
+            <div className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-[#ea580c]" /> High</div>
+            <div className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-[#ca8a04]" /> Medium</div>
+            <div className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-[#16a34a]" /> Low</div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+})
 
 export default memo(RiskMap)

@@ -23,11 +23,74 @@ logger = logging.getLogger(__name__)
 
 def _norm(s: str) -> str:
     t = (s or "").replace("-", " ")
-    return re.sub(r"\s+", " ", t.lower().strip())
+    t = re.sub(r"\s+", " ", t.lower().strip())
+    t = re.sub(r"\brsk\b", "risk", t)
+    t = t.replace("spplier", "supplier")
+    return t
+
+
+def extract_trend_anchor_date(text: str, default_year: int = 2026) -> str | None:
+    """Return YYYY-MM-DD if the user named a calendar day (e.g. '23 apr', 'apr 23', '24th april', '2026-04-23')."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for blob in (raw, _norm(raw)):
+        iso = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", blob)
+        if iso:
+            return f"{iso.group(1)}-{iso.group(2)}-{iso.group(3)}"
+        dmy = re.search(r"\b(\d{1,2})[/.](\d{1,2})[/.](20\d{2})\b", blob)
+        if dmy:
+            dd, mo, yy = int(dmy.group(1)), int(dmy.group(2)), int(dmy.group(3))
+            if 1 <= mo <= 12 and 1 <= dd <= 31:
+                return f"{yy}-{mo:02d}-{dd:02d}"
+        mdy = re.search(r"\b(\d{1,2})[/.](\d{1,2})\b", blob)
+        if mdy and re.search(r"\b20\d{2}\b", blob):
+            continue
+        low = blob.lower()
+        months = (
+            ("january", 1), ("february", 2), ("march", 3), ("april", 4), ("may", 5), ("june", 6),
+            ("july", 7), ("august", 8), ("september", 9), ("october", 10), ("november", 11), ("december", 12),
+            ("jan", 1), ("feb", 2), ("mar", 3), ("apr", 4), ("may", 5), ("jun", 6),
+            ("jul", 7), ("aug", 8), ("sep", 9), ("oct", 10), ("nov", 11), ("dec", 12),
+        )
+        for name, num in months:
+            if name not in low:
+                continue
+            dm = re.search(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{re.escape(name)}\b", low)
+            if not dm:
+                dm = re.search(rf"\b{re.escape(name)}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", low)
+            if dm:
+                d = int(dm.group(1))
+                if 1 <= d <= 31:
+                    return f"{default_year}-{num:02d}-{d:02d}"
+        md = re.search(r"\b(\d{1,2})[/\-](\d{1,2})\b", low)
+        if md and not re.search(r"\b20\d{2}\b", low):
+            mo, dpart = int(md.group(1)), int(md.group(2))
+            if 1 <= mo <= 12 and 1 <= dpart <= 31:
+                return f"{default_year}-{mo:02d}-{dpart:02d}"
+    return None
 
 
 def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
     m = _norm(message)
+    _country_q = ("country" in m) or ("countr" in m)
+    if _country_q and "highest" in m and "lowest" in m and ("risk" in m or "overall" in m):
+        return "country_facts", {"fact": "avg_overall_extremes"}
+    if (
+        _country_q
+        and "highest" in m
+        and "lowest" not in m
+        and ("risk" in m or "overall" in m)
+        and "supplier" not in m
+        and "suppliers" not in m
+    ):
+        return "country_facts", {"fact": "avg_overall_max"}
+
+    # Which suppliers have critical alerts → list names (before generic alert count)
+    if re.search(r"\balerts?\b", m) and "critical" in m and any(
+        p in m for p in ("which supplier", "which suppliers", "who ", "names", "name ")
+    ):
+        return "critical_supplier_list", {"pillar": "overall", "level": "CRITICAL"}
 
     # AUTO alert counts + critical alternate pool (before generic alert phrases)
     if "how many" in m and "alert" in m and any(
@@ -70,6 +133,20 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
     ):
         if any(p in m for p in ("risk", "supplier", "portfolio", "score", "srm", "export", "csv", "report", "file")):
             return "risk_scores_export", {}
+
+    # Operational / performance pillar breakdown (before dependency and short "average operational" portfolio_summary)
+    if re.search(r"\boperat|opert|performance", m) and re.search(
+        r"\bbreakdown\b|\bcomponents?\b|\bdrivers?\b|\bsub[\s-]?kpi|\bsub[\s-]?scores?\b",
+        m,
+    ):
+        return "operational_risk_breakdown", {}
+
+    # Dependency pillar detail (before generic "distribution" / portfolio_summary)
+    if re.search(r"\bdependency\b", m) and re.search(
+        r"\bbreakdown\b|\bcomponents?\b|\bdrivers?\b|\bsub[\s-]?kpi|\bsub[\s-]?scores?\b|\bexplain\b|\bwhat contributes\b",
+        m,
+    ):
+        return "dependency_risk_breakdown", {}
 
     # Pillar level distribution (must be before portfolio_summary to avoid "how many" collision)
     if ("each pillar" in m or "for each" in m or "per pillar" in m or "all pillar" in m) and any(p in m for p in ("low", "medium", "high", "critical", "how many", "distribution")):
@@ -243,14 +320,57 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
 
     # "Summarize … riskiest …" is narrative (general LLM), not a request for the ranked top-risk table.
     if "summarize" not in m and "summarise" not in m:
-        if any(p in m for p in ("top risk", "highest risk", "riskiest", "highest overall", "worst overall", "top ten")):
+        country_only = _country_q and "supplier" not in m and "suppliers" not in m
+        if not country_only and any(
+            p in m for p in ("top risk", "highest risk", "riskiest", "highest overall", "worst overall", "top ten")
+        ):
             return "top_risk_suppliers", {"pillar": _detect_pillar(m), "limit": _parse_limit(m)}
 
-        if any(p in m for p in ("highest financial", "worst financial", "highest dependency", "worst dependency", "highest operational", "worst operational", "highest geopolitical", "worst geopolitical")):
+        if not country_only and any(
+            p in m
+            for p in (
+                "highest financial",
+                "worst financial",
+                "highest dependency",
+                "worst dependency",
+                "highest operational",
+                "worst operational",
+                "highest geopolitical",
+                "worst geopolitical",
+            )
+        ):
             return "top_risk_suppliers", {"pillar": _detect_pillar(m), "limit": _parse_limit(m)}
 
-    # Country risk
-    if ("countr" in m) and any(p in m for p in ("risk", "high", "critical", "most", "which")):
+    if _country_q and any(
+        x in m
+        for x in (
+            "most supplier",
+            "most suppliers",
+            "highest number",
+            "largest number",
+            "how many supplier",
+            "supplier count",
+        )
+    ):
+        return "country_facts", {"fact": "most_suppliers"}
+
+    # Country risk (full table)
+    if _country_q and any(
+        p in m
+        for p in (
+            "risk",
+            "high",
+            "critical",
+            "which",
+            "summary",
+            "list",
+            "average",
+            "avg",
+            "per country",
+            "by country",
+            "calculate",
+        )
+    ) and not (_country_q and "highest" in m and "lowest" in m and ("risk" in m or "overall" in m)):
         return "country_risk_summary", {}
 
     # Spend at risk (before critical_supplier_list to avoid "critical" collision)
@@ -524,7 +644,8 @@ def route_llm(message: str) -> tuple[str | None, dict[str, Any]]:
         "Map the user message to one analytics query. Allowed query names exactly: "
         f"{allowed}. "
         "Respond with JSON only: {\"query\": <name or null>, \"params\": { ... }}. "
-        "params for snapshot_portfolio_trend may include limit_points (int). "
+        "params for snapshot_portfolio_trend may include limit_points (int) and optional on_date (YYYY-MM-DD) "
+        "when the user names a calendar day. "
         "params for supplier_snapshot_series must include supplier_id when relevant. "
         "params for supplier_risk_trend must include supplier_id; optional limit_points (int). "
         "combined_auto_alerts_and_critical_alternates takes no params (open AUTO alert counts + critical alternate pool). "
@@ -576,6 +697,11 @@ def run_nl_analytics(
         return _answer_with_llm_general(text, get_overview)
 
     try:
+        if q == "snapshot_portfolio_trend":
+            d = extract_trend_anchor_date(text)
+            if d:
+                params = dict(params)
+                params["on_date"] = d
         result = metrics_api.run_query(q, params, srm_root=srm_root, get_overview=get_overview)
     except ValueError as e:
         return {"error": str(e), "query": q, "params": params, "source": source}
@@ -597,9 +723,35 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
     try:
         if query == "alert_statistics":
             n = int(result.get("overall_critical_supplier_count") or 0)
-            return (
-                f"**Critical suppliers:** {n} (overall CRITICAL — same as the dashboard Critical Alerts KPI)."
+            um = (user_message or "").lower()
+            want_names = any(
+                w in um for w in ("which", "who", "name", "list", "show me")
             )
+            lines = [
+                f"**Critical suppliers:** {n} (overall CRITICAL band — same basis as the dashboard critical-alerts rail).",
+            ]
+            if want_names or n <= 40:
+                sups = result.get("critical_suppliers") or []
+                if sups:
+                    lines.append("")
+                    lines.append("**Suppliers (name · id · country):**")
+                    for s in sups[:40]:
+                        sid = s.get("supplier_id", "")
+                        sn = (s.get("supplier_name") or "").strip()
+                        co = (s.get("country") or "").strip()
+                        sc = s.get("overall_risk_score")
+                        try:
+                            sc_s = f" — overall {float(sc):.1f}" if sc is not None else ""
+                        except (TypeError, ValueError):
+                            sc_s = ""
+                        lines.append(f"  • **{sn or sid}** (`{sid}`){(' · ' + co) if co else ''}{sc_s}")
+                    if len(sups) > 40:
+                        lines.append(f"  … and {len(sups) - 40} more")
+                else:
+                    lines.append("No supplier rows in the latest overview match overall CRITICAL.")
+            else:
+                lines.append("Ask **which suppliers have critical alerts** to list names.")
+            return "\n".join(lines)
 
         if query == "combined_auto_alerts_and_critical_alternates":
             pool = result.get("critical_alternate_pool") or {}
@@ -659,28 +811,60 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
 
         if query == "snapshot_portfolio_trend":
             pts = result.get("points") or []
+            note = result.get("note")
+            on_d = result.get("on_date")
             if not pts:
-                return "No snapshot data available for trend."
+                return note or "No snapshot data available for that filter."
+            if on_d and len(pts) == 1:
+                p0 = pts[0]
+                def _r4(x: Any) -> str:
+                    if x is None:
+                        return "—"
+                    try:
+                        return f"{float(x):.4f}"
+                    except (TypeError, ValueError):
+                        return str(x)
+                n = p0.get("supplier_count")
+                lines = [
+                    f"**Portfolio trend for {on_d}** (aligned with Analysis tab daily-average logic).",
+                    str(note) if note else "",
+                    "",
+                    "**Day-level averages** (mean of all snapshot batches that ran this UTC calendar day):",
+                    f"- **Overall:** {_r4(p0.get('avg_overall'))}/100",
+                    f"- **Operational:** {_r4(p0.get('avg_performance'))}/100",
+                    f"- **Financial:** {_r4(p0.get('avg_financial'))}/100",
+                    f"- **Geopolitical:** {_r4(p0.get('avg_geo'))}/100",
+                    f"- **Dependency:** {_r4(p0.get('avg_dependency'))}/100",
+                    f"- **Suppliers in each batch:** {n if n is not None else '—'}",
+                    "",
+                    "Ask for the full time series without a date to see every batch timestamp.",
+                ]
+                return "\n".join(x for x in lines if x != "")
             lines = [
-                f"**Portfolio snapshot trend** — {len(pts)} batch(es) (same data as pillar trend charts).",
-                "Each row: **avg_overall**, **avg_performance** (operational), **avg_financial**, **avg_geo** (geopolitical), **avg_dependency**.",
+                f"**Portfolio snapshot trend** — {len(pts)} batch row(s)"
+                + (f" (filtered to **{on_d}**)" if on_d else "") + ".",
             ]
-            for p in pts[:10]:
+            if note:
+                lines.append(str(note))
+            for p in pts[:15]:
                 ts = p.get("batch_ts") or p.get("captured_at") or "—"
                 avg_ov = p.get("avg_overall")
+                avg_perf = p.get("avg_performance")
                 avg_geo = p.get("avg_geo")
                 avg_fin = p.get("avg_financial")
+                avg_dep = p.get("avg_dependency")
                 count = p.get("supplier_count")
-                line = f"  {ts}: overall={avg_ov}, geo={avg_geo}, financial={avg_fin}"
+                line = (
+                    f"  {ts}: overall={avg_ov}, operational={avg_perf}, financial={avg_fin}, "
+                    f"geo={avg_geo}, dependency={avg_dep}"
+                )
                 if count:
                     line += f", n={count}"
                 lines.append(line)
-            if len(pts) > 10:
-                lines.append(f"  ... and {len(pts) - 10} more data points")
-            lines.append(
-                "_Sub-KPI_ time series (debt, liquidity, …) need snapshot fields populated after refresh; "
-                "this query is portfolio-wide pillar **averages** per batch."
-            )
+            if len(pts) > 15:
+                lines.append(f"  … ({len(pts) - 15} more not shown)")
+            if on_d:
+                lines.append(f"_Tip: for **{on_d}** only, the assistant returns the **single day-average row** above when the date is detected in your question._")
             return "\n".join(lines)
 
         if query == "snapshot_daily_trend":
@@ -744,6 +928,29 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
         if query == "top_risk_suppliers":
             sups = result.get("suppliers") or []
             pillar = result.get("pillar", "overall")
+            um = (user_message or "").lower()
+            ask_one = bool(
+                re.search(r"\bwhich supplier\b", um)
+                or re.search(r"\bwhat supplier\b", um)
+                or (
+                    "which " in um
+                    and "supplier" in um
+                    and "highest" in um
+                    and not any(x in um for x in ("top 10", "top ten", "list all", "show all", "all supplier"))
+                )
+            )
+            if ask_one and sups:
+                s = sups[0]
+                sid = s.get("supplier_id")
+                sn = (s.get("supplier_name") or "").strip()
+                country = s.get("country") or ""
+                score = s.get("score")
+                level = s.get("level") or ""
+                name_part = f" ({sn})" if sn else ""
+                return (
+                    f"**Highest-risk supplier** ({pillar.title()}): **{sid}**{name_part} — **{country}** — "
+                    f"score **{score}** [{level}]."
+                )
             lines = [f"**Top {len(sups)} Riskiest Suppliers** ({pillar.title()} risk)"]
             for i, s in enumerate(sups, 1):
                 sid = s.get("supplier_id")
@@ -753,6 +960,46 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
                 level = s.get("level") or ""
                 lines.append(f"  {i}. {sid} ({sn}) — {country} — Score: {score} [{level}]")
             return "\n".join(lines)
+
+        if query == "country_facts":
+            fact = result.get("fact")
+            meta = result.get("meta") or {}
+            gen = meta.get("overview_generated_at")
+            head = "**Country facts** (from current overview rows)"
+            if gen:
+                head += f" — data as of `{gen}`."
+            lines = [head, ""]
+            if fact == "most_suppliers":
+                L = result.get("leader")
+                if not L:
+                    return lines[0] + "\n\nNo country data."
+                lines.append(
+                    f"**Most suppliers in one country:** **{L.get('country')}** — **{L.get('supplier_count')}** suppliers "
+                    f"(avg overall risk **{L.get('avg_overall_risk')}**/100, HIGH+CRITICAL count **{L.get('high_critical_count')}**)."
+                )
+                return "\n".join(lines)
+            if fact == "avg_overall_extremes":
+                hi = result.get("highest")
+                lo = result.get("lowest")
+                if not hi or not lo:
+                    return lines[0] + "\n\nInsufficient country averages."
+                lines.append(
+                    f"**Highest average overall risk:** **{hi.get('country')}** ({hi.get('avg_overall_risk')}/100, n={hi.get('supplier_count')})."
+                )
+                lines.append(
+                    f"**Lowest average overall risk:** **{lo.get('country')}** ({lo.get('avg_overall_risk')}/100, n={lo.get('supplier_count')})."
+                )
+                return "\n".join(lines)
+            if fact == "avg_overall_max":
+                hi = result.get("highest")
+                if not hi:
+                    return lines[0] + "\n\nInsufficient country averages."
+                lines.append(
+                    f"**Highest average overall risk (country):** **{hi.get('country')}** — **{hi.get('avg_overall_risk')}**/100 "
+                    f"({hi.get('supplier_count')} suppliers)."
+                )
+                return "\n".join(lines)
+            return lines[0]
 
         if query == "country_risk_summary":
             countries = result.get("countries") or []
@@ -764,6 +1011,55 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
                 hc = c.get("high_critical_count")
                 levels = c.get("levels", {})
                 lines.append(f"  {name}: {cnt} suppliers, avg risk={avg}, HIGH/CRITICAL={hc} (C:{levels.get('CRITICAL',0)} H:{levels.get('HIGH',0)} M:{levels.get('MEDIUM',0)} L:{levels.get('LOW',0)})")
+            return "\n".join(lines)
+
+        if query == "operational_risk_breakdown":
+            total = result.get("total_suppliers", 0)
+            avgp = result.get("avg_performance_risk_score")
+            levels = result.get("level_distribution") or {}
+            subs = result.get("sub_kpi_averages") or {}
+            lines = [
+                f"**Operational (performance) risk breakdown** ({total} suppliers in current overview)",
+                f"**Average operational score:** {avgp if avgp is not None else '—'}/100",
+                "**Level distribution:** "
+                f"CRITICAL={levels.get('CRITICAL', 0)}, HIGH={levels.get('HIGH', 0)}, "
+                f"MEDIUM={levels.get('MEDIUM', 0)}, LOW={levels.get('LOW', 0)}",
+                "**Sub-KPI averages** (from stored performance components):",
+            ]
+            labels = {
+                "delivery_risk": "Delivery risk",
+                "quality_risk": "Quality risk",
+                "fill_rate_risk": "Fill rate risk",
+                "rejection_risk": "Rejection risk",
+            }
+            for k, lab in labels.items():
+                v = subs.get(k)
+                lines.append(f"  • {lab}: {v if v is not None else '—'}")
+            return "\n".join(lines)
+
+        if query == "dependency_risk_breakdown":
+            total = result.get("total_suppliers", 0)
+            avgd = result.get("avg_dependency_risk_score")
+            levels = result.get("level_distribution") or {}
+            subs = result.get("sub_kpi_averages") or {}
+            lines = [
+                f"**Dependency risk breakdown** ({total} suppliers in current overview)",
+                f"**Average dependency score:** {avgd if avgd is not None else '—'}/100",
+                "**Level distribution:** "
+                f"CRITICAL={levels.get('CRITICAL', 0)}, HIGH={levels.get('HIGH', 0)}, "
+                f"MEDIUM={levels.get('MEDIUM', 0)}, LOW={levels.get('LOW', 0)}",
+                "**Sub-KPI averages** (from stored dependency components):",
+            ]
+            labels = {
+                "spend_concentration_risk": "Spend concentration",
+                "material_single_source_risk": "Single-source materials",
+                "geographic_concentration_risk": "Geographic concentration",
+                "spend_volatility_risk": "Spend volatility",
+                "lead_time_risk": "Lead time",
+            }
+            for k, lab in labels.items():
+                v = subs.get(k)
+                lines.append(f"  • {lab}: {v if v is not None else '—'}")
             return "\n".join(lines)
 
         if query == "pillar_level_distribution":
@@ -789,8 +1085,8 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
             lv = str(result.get("level") or "CRITICAL").upper()
             sups = result.get("suppliers") or []
             count = result.get("count", 0)
-            lines = [f"**{lv}** suppliers ({pillar.title()} pillar) — {count} total (showing up to 25)"]
-            for s in sups[:25]:
+            lines = [f"**{lv}** suppliers ({pillar.title()} pillar) — {count} total (showing up to 50)"]
+            for s in sups[:50]:
                 sid = s.get("supplier_id")
                 sn = s.get("supplier_name") or ""
                 country = s.get("country") or ""

@@ -117,6 +117,16 @@ function shortWhen(iso: string | undefined): string {
   return d.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
 }
 
+/** Keep frozen AUTO alert prose aligned with the latest overview row when overall drifted. */
+function reconcileAlertBodyOverallScore(body: string | null | undefined, liveOverall: number | undefined): string {
+  const b = (body || '').trim()
+  if (liveOverall == null || Number.isNaN(liveOverall)) return b
+  return b.replace(
+    /\boverall score of\s+\d+(?:\.\d+)?\/100/gi,
+    `overall score of ${liveOverall.toFixed(1)}/100`,
+  )
+}
+
 function numOrUndef(v: unknown): number | undefined {
   if (typeof v === 'number' && !Number.isNaN(v)) return v
   if (v != null && typeof v !== 'object' && !Number.isNaN(Number(v))) return Number(v)
@@ -126,6 +136,50 @@ function numOrUndef(v: unknown): number | undefined {
 function parseRiskContext(raw: string | null): Record<string, unknown> | null {
   if (!raw?.trim()) return null
   try { return JSON.parse(raw) as Record<string, unknown> } catch { return null }
+}
+
+/** Align synthetic CRITICAL placeholders with live overview so AI + pillar bars match the table. */
+function buildSyntheticAlertContext(row: SupplierRow): Record<string, unknown> {
+  const overall = numOrUndef(row.overall_risk_score)
+  const perf = numOrUndef(row.performance_risk_score)
+  const fin = numOrUndef(row.financial_risk_score)
+  const geo = numOrUndef(row.geopolitical_risk_score)
+  const dep = numOrUndef(row.dependency_risk_score)
+  const variables: Record<string, number | undefined> = {
+    overall,
+    performance: perf,
+    financial: fin,
+    geo,
+    dependency: dep,
+  }
+  const risk_levels: Record<string, string> = {
+    overall: String(row.overall_risk_level ?? ''),
+    performance: String(row.performance_risk_level ?? ''),
+    financial: String(row.financial_risk_level ?? ''),
+    geopolitical: String(row.geopolitical_risk_level ?? ''),
+    dependency: String(row.dependency_risk_level ?? ''),
+  }
+  const pillar_breakdown: Record<string, number | undefined> = {
+    performance: perf,
+    financial: fin,
+    geo,
+    dependency: dep,
+  }
+  const ranked: [string, number][] = []
+  if (typeof dep === 'number') ranked.push(['Dependency', dep])
+  if (typeof fin === 'number') ranked.push(['Financial', fin])
+  if (typeof perf === 'number') ranked.push(['Performance', perf])
+  if (typeof geo === 'number') ranked.push(['Geopolitical', geo])
+  ranked.sort((a, b) => b[1] - a[1])
+  const primary_risk_driver = ranked.length ? ranked[0][0] : ''
+  return {
+    variables,
+    risk_levels,
+    pillar_breakdown,
+    primary_risk_driver,
+    summary:
+      'Overall composite risk is CRITICAL. No separate sourcing rule fired yet — review alternates and mitigation.',
+  }
 }
 
 function riskScoreDisplay(a: AlertRecord): string | null {
@@ -276,7 +330,20 @@ function AlertTableRow({
   const score = riskScoreDisplay(a)
   const label = severityLabel(a.severity)
   const badge = severityBadge(a.severity)
-  const ctx = parseRiskContext(a.risk_context_json)
+  const storedCtx = useMemo(() => parseRiskContext(a.risk_context_json), [a.risk_context_json])
+  const ctx = useMemo((): Record<string, unknown> | null => {
+    if (a.synthetic) {
+      if (supplierRow) return buildSyntheticAlertContext(supplierRow)
+      return {
+        summary: (a.body || '').trim() || 'Overall composite risk is CRITICAL.',
+        variables: {},
+        risk_levels: {},
+        pillar_breakdown: {},
+        primary_risk_driver: '',
+      }
+    }
+    return storedCtx
+  }, [a.synthetic, a.body, supplierRow, storedCtx])
 
   const driverLabel = ctx?.primary_risk_driver ? String(ctx.primary_risk_driver) : null
   const supplierName = String(a.title || '').replace(/^(CRITICAL|AUTO|MANUAL):?\s*/i, '').trim()
@@ -345,6 +412,15 @@ function PillarBar({ label, score, level }: { label: string; score: number; leve
 }
 
 
+type PoForwardResponse = {
+  line_count?: number
+  distinct_po_count?: number
+  total_po_value?: number
+  months?: number
+  window_start?: string
+  window_end?: string
+}
+
 function AlertExpandedContent({
   alert: a,
   ctx,
@@ -360,13 +436,15 @@ function AlertExpandedContent({
   const location = useLocation()
   const [narrative, setNarrative] = useState<string | null>(null)
   const [narrativeLoading, setNarrativeLoading] = useState(false)
+  const [poFwd, setPoFwd] = useState<PoForwardResponse | null>(null)
+  const [poFwdLoading, setPoFwdLoading] = useState(false)
 
   useEffect(() => {
     setNarrative(null)
-  }, [a.id, a.supplier_id, supplierRow?.overall_risk_score, supplierRow?.financial_risk_score])
+  }, [a.id, a.supplier_id, supplierRow?.overall_risk_score, supplierRow?.financial_risk_score, ctx])
 
   const fetchNarrative = useCallback(() => {
-    if (narrative || narrativeLoading || !ctx) return
+    if (narrative || narrativeLoading || !ctx || !Object.keys(ctx).length) return
     setNarrativeLoading(true)
     const live = supplierRow
       ? {
@@ -392,6 +470,30 @@ function AlertExpandedContent({
   }, [a.supplier_id, a.title, ctx, narrative, narrativeLoading, supplierRow])
 
   useEffect(() => { fetchNarrative() }, [fetchNarrative])
+
+  useEffect(() => {
+    const sid = String(a.supplier_id || '').trim()
+    if (!sid) {
+      setPoFwd(null)
+      return
+    }
+    let cancel = false
+    setPoFwdLoading(true)
+    axios
+      .get<PoForwardResponse>(`/api/supplier/${encodeURIComponent(sid)}/po_forward_looking?months=6`, { timeout: 30_000 })
+      .then((r) => {
+        if (!cancel) setPoFwd(r.data ?? null)
+      })
+      .catch(() => {
+        if (!cancel) setPoFwd(null)
+      })
+      .finally(() => {
+        if (!cancel) setPoFwdLoading(false)
+      })
+    return () => {
+      cancel = true
+    }
+  }, [a.supplier_id])
 
   const variables = (ctx?.variables || ctx?.scores_at_alert || {}) as Record<string, number>
   const levels = (ctx?.risk_levels || {}) as Record<string, string>
@@ -433,22 +535,35 @@ function AlertExpandedContent({
 
   const spend = numOrUndef(supplierRow?.spend_share_pct)
 
-  if (a.synthetic) {
-    return (
-      <div className="space-y-3">
-        <p className="text-xs leading-relaxed text-slate-600">{a.body}</p>
-        {supplierRow ? (
-          <p className="text-[11px] text-slate-500">
-            Overall{' '}
-            {supplierRow.overall_risk_score != null
-              ? `${Number(supplierRow.overall_risk_score).toFixed(1)}/100`
-              : '—'}{' '}
-            · open the alternates panel for ranked substitutes.
-          </p>
-        ) : null}
-      </div>
-    )
-  }
+  const poFwdBlock = (() => {
+    if (poFwdLoading) {
+      return { lines: ['Loading forward order exposure…'] as string[], paras: [] as string[] }
+    }
+    if (!poFwd) return { lines: [] as string[], paras: [] as string[] }
+    const lineItems = typeof poFwd.line_count === 'number' ? poFwd.line_count : 0
+    const orders = typeof poFwd.distinct_po_count === 'number' ? poFwd.distinct_po_count : 0
+    const val = typeof poFwd.total_po_value === 'number' ? poFwd.total_po_value : 0
+    const mos = typeof poFwd.months === 'number' ? poFwd.months : 6
+    const money = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(val)
+    if (lineItems === 0 && val === 0) {
+      return {
+        lines: [
+          `No scheduled purchase orders with due dates in the next ${mos} months appear for this supplier in the enriched PO dataset.`,
+        ],
+        paras: [
+          'If you expected coverage, confirm supplier IDs match between the risk overview and PO file, and that due dates are populated.',
+        ],
+      }
+    }
+    const head: string[] = [
+      `Forward orders (next ${mos} months): about ${orders} distinct purchase order${orders === 1 ? '' : 's'}, ${lineItems} order line${lineItems === 1 ? '' : 's'}, roughly ${money} in recorded order value (po_value in your PO file).`,
+    ]
+    const impact: string[] = [
+      'When a supplier sits in the **overall CRITICAL** band, these open commitments mean execution risk is elevated: delays, partial shipments, or failure can disrupt the materials tied to those orders. ',
+      'Treat the amounts as **exposure to reschedule / qualify alternates**, not a prediction of loss — use the alternates panel for ranked substitutes and timelines.',
+    ]
+    return { lines: head, paras: impact }
+  })()
 
   return (
     <div className="space-y-4">
@@ -465,9 +580,14 @@ function AlertExpandedContent({
       </div>
       {a.body?.trim() && (
         <p className="text-xs leading-relaxed text-slate-600 border-l-2 border-rose-200 pl-3">
-          {a.body}
+          {reconcileAlertBodyOverallScore(a.body, numOrUndef(supplierRow?.overall_risk_score))}
         </p>
       )}
+      {a.synthetic && supplierRow?.overall_risk_score != null ? (
+        <p className="text-[11px] text-slate-600">
+          Overall {Number(supplierRow.overall_risk_score).toFixed(1)}/100 (live portfolio) · open the alternates panel for ranked substitutes.
+        </p>
+      ) : null}
       {/* Why this alert */}
       <div>
         <div className="flex items-center gap-2 mb-2">
@@ -526,6 +646,18 @@ function AlertExpandedContent({
           )}
         </div>
       )}
+
+      {(poFwdBlock.lines.length > 0 || poFwdBlock.paras.length > 0) ? (
+        <div className="rounded-lg border border-indigo-100 bg-gradient-to-br from-indigo-50/80 to-white px-3 py-3 space-y-2">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-900">Forward purchase orders</p>
+          {poFwdBlock.lines.map((t, i) => (
+            <p key={i} className="text-xs leading-relaxed text-slate-800">{t}</p>
+          ))}
+          {poFwdBlock.paras.map((t, i) => (
+            <p key={`p-${i}`} className="text-[11px] leading-relaxed text-slate-600">{t}</p>
+          ))}
+        </div>
+      ) : null}
 
       {/* Loss / exposure */}
       <div className="rounded-lg border border-amber-100 bg-amber-50/50 px-3 py-2.5">

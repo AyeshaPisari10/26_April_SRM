@@ -241,6 +241,9 @@ def _po_operational_monthly_trend(
 
 ALLOWED_QUERIES = frozenset({
     "store_health",
+    "dependency_risk_breakdown",
+    "operational_risk_breakdown",
+    "country_facts",
     "portfolio_summary",
     "alert_statistics",
     "snapshot_portfolio_trend",
@@ -321,6 +324,111 @@ def run_query(
             "rag_chunks": rag_store.rag_chunk_count(srm_root),
         }
 
+    if name == "operational_risk_breakdown":
+        ov = get_overview()
+        rows = ov.get("suppliers") or []
+        perf_keys = (
+            "delivery_risk",
+            "quality_risk",
+            "fill_rate_risk",
+            "rejection_risk",
+        )
+        sums: dict[str, float] = {k: 0.0 for k in perf_keys}
+        counts: dict[str, int] = {k: 0 for k in perf_keys}
+        level_ct = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}
+        perf_scores: list[float] = []
+        for r in rows:
+            lv = str(r.get("performance_risk_level") or "").strip().upper()
+            if lv in level_ct:
+                level_ct[lv] += 1
+            pv = r.get("performance_risk_score")
+            if pv is not None:
+                try:
+                    fv = float(pv)
+                    if not math.isnan(fv):
+                        perf_scores.append(fv)
+                except (TypeError, ValueError):
+                    pass
+            comp = r.get("perf_components")
+            if not isinstance(comp, dict):
+                continue
+            for k in perf_keys:
+                v = comp.get(k)
+                if v is None:
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isnan(fv):
+                    continue
+                sums[k] += fv
+                counts[k] += 1
+        avg_perf = round(sum(perf_scores) / len(perf_scores), 2) if perf_scores else None
+        avgs = {
+            k: (round(sums[k] / counts[k], 2) if counts[k] else None)
+            for k in perf_keys
+        }
+        return {
+            "total_suppliers": len(rows),
+            "avg_performance_risk_score": avg_perf,
+            "level_distribution": level_ct,
+            "sub_kpi_averages": avgs,
+        }
+
+    if name == "dependency_risk_breakdown":
+        ov = get_overview()
+        rows = ov.get("suppliers") or []
+        dep_keys = (
+            "spend_concentration_risk",
+            "material_single_source_risk",
+            "geographic_concentration_risk",
+            "spend_volatility_risk",
+            "lead_time_risk",
+        )
+        sums: dict[str, float] = {k: 0.0 for k in dep_keys}
+        counts: dict[str, int] = {k: 0 for k in dep_keys}
+        level_ct = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}
+        dep_scores: list[float] = []
+        for r in rows:
+            lv = str(r.get("dependency_risk_level") or "").strip().upper()
+            if lv in level_ct:
+                level_ct[lv] += 1
+            dv = r.get("dependency_risk_score")
+            if dv is not None:
+                try:
+                    fv = float(dv)
+                    if not math.isnan(fv):
+                        dep_scores.append(fv)
+                except (TypeError, ValueError):
+                    pass
+            comp = r.get("dep_components")
+            if not isinstance(comp, dict):
+                continue
+            for k in dep_keys:
+                v = comp.get(k)
+                if v is None:
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isnan(fv):
+                    continue
+                sums[k] += fv
+                counts[k] += 1
+        avg_dep = round(sum(dep_scores) / len(dep_scores), 2) if dep_scores else None
+        avgs = {
+            k: (round(sums[k] / counts[k], 2) if counts[k] else None)
+            for k in dep_keys
+        }
+        return {
+            "total_suppliers": len(rows),
+            "avg_dependency_risk_score": avg_dep,
+            "level_distribution": level_ct,
+            "sub_kpi_averages": avgs,
+        }
+
     if name == "portfolio_summary":
         ov = get_overview()
         rows = ov.get("suppliers") or []
@@ -376,6 +484,16 @@ def run_query(
         rows = ov.get("suppliers") or []
         crit_n = sum(1 for r in rows if str(r.get("overall_risk_level") or "").upper() == "CRITICAL")
         stats["overall_critical_supplier_count"] = int(crit_n)
+        stats["critical_suppliers"] = [
+            {
+                "supplier_id": r.get("supplier_id"),
+                "supplier_name": r.get("supplier_name"),
+                "country": r.get("country"),
+                "overall_risk_score": r.get("overall_risk_score"),
+            }
+            for r in rows
+            if str(r.get("overall_risk_level") or "").upper() == "CRITICAL"
+        ]
         return stats
 
     if name == "combined_auto_alerts_and_critical_alternates":
@@ -395,7 +513,46 @@ def run_query(
 
     if name == "snapshot_portfolio_trend":
         lim = int(params.get("limit_points") or 90)
-        return {"points": srm_store.snapshot_portfolio_trend(srm_root, limit_points=lim)}
+        on_date = str(params.get("on_date") or "").strip()
+        note: str | None = None
+        if on_date:
+            day_pts = srm_store.snapshot_portfolio_trend_for_calendar_day(srm_root, on_date)
+            if not day_pts:
+                return {
+                    "points": [],
+                    "on_date": on_date,
+                    "note": f"No portfolio snapshot batches on {on_date}. Try another date or run Refresh data.",
+                }
+            if len(day_pts) == 1:
+                pts = day_pts
+                note = f"One snapshot batch on {on_date}."
+            else:
+                merged: dict[str, Any] = dict(day_pts[0])
+                n_batches = len(day_pts)
+                for key in ("avg_overall", "avg_performance", "avg_financial", "avg_geo", "avg_dependency"):
+                    vals = []
+                    for p in day_pts:
+                        v = p.get(key)
+                        if v is not None:
+                            try:
+                                vals.append(float(v))
+                            except (TypeError, ValueError):
+                                pass
+                    merged[key] = round(sum(vals) / len(vals), 4) if vals else None
+                scnts = [p.get("supplier_count") for p in day_pts if p.get("supplier_count") is not None]
+                if scnts:
+                    merged["supplier_count"] = int(round(sum(int(x) for x in scnts) / len(scnts)))
+                merged["captured_at"] = f"{on_date} (avg of {n_batches} batches)"
+                merged["source"] = "day_mean"
+                pts = [merged]
+                note = (
+                    f"Averaged **{n_batches}** snapshot batches on **{on_date}** "
+                    "(mean of batch-level portfolio averages — multiple refreshes the same day are combined)."
+                )
+        else:
+            raw = srm_store.snapshot_portfolio_trend(srm_root, limit_points=max(lim, 400))
+            pts = raw[: max(1, min(lim, 500))]
+        return {"points": pts, "on_date": on_date or None, "note": note}
 
     if name == "po_operational_monthly_trend":
         lim = int(params.get("limit_months") or 24)
@@ -584,6 +741,66 @@ def run_query(
             })
         result_list.sort(key=lambda x: -(x["high_critical_count"]))
         return {"countries": result_list}
+
+    if name == "country_facts":
+        ov = get_overview()
+        rows = ov.get("suppliers") or []
+        fact = str(params.get("fact") or "").strip().lower()
+        by_country: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            c = str(r.get("country") or "Unknown").strip() or "Unknown"
+            if c not in by_country:
+                by_country[c] = {"country": c, "count": 0, "scores": [], "levels": {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}}
+            by_country[c]["count"] += 1
+            lv = str(r.get("overall_risk_level") or "").upper()
+            if lv in by_country[c]["levels"]:
+                by_country[c]["levels"][lv] += 1
+            v = r.get("overall_risk_score")
+            if v is not None:
+                try:
+                    fv = float(v)
+                    if not math.isnan(fv):
+                        by_country[c]["scores"].append(fv)
+                except (TypeError, ValueError):
+                    pass
+        result_list: list[dict[str, Any]] = []
+        for c, info in by_country.items():
+            avg = round(sum(info["scores"]) / len(info["scores"]), 2) if info["scores"] else None
+            result_list.append({
+                "country": c,
+                "supplier_count": info["count"],
+                "avg_overall_risk": avg,
+                "high_critical_count": info["levels"]["HIGH"] + info["levels"]["CRITICAL"],
+                "levels": info["levels"],
+            })
+        if fact == "most_suppliers":
+            if not result_list:
+                return {"fact": fact, "leader": None}
+            leader = max(result_list, key=lambda x: int(x["supplier_count"]))
+            return {"fact": fact, "leader": leader, "meta": {"overview_generated_at": (ov.get("meta") or {}).get("overview_generated_at")}}
+        if fact == "avg_overall_extremes":
+            with_avg = [x for x in result_list if x.get("avg_overall_risk") is not None]
+            if not with_avg:
+                return {"fact": fact, "highest": None, "lowest": None}
+            hi = max(with_avg, key=lambda x: float(x["avg_overall_risk"]))
+            lo = min(with_avg, key=lambda x: float(x["avg_overall_risk"]))
+            return {
+                "fact": fact,
+                "highest": hi,
+                "lowest": lo,
+                "meta": {"overview_generated_at": (ov.get("meta") or {}).get("overview_generated_at")},
+            }
+        if fact == "avg_overall_max":
+            with_avg = [x for x in result_list if x.get("avg_overall_risk") is not None]
+            if not with_avg:
+                return {"fact": fact, "highest": None, "meta": {"overview_generated_at": (ov.get("meta") or {}).get("overview_generated_at")}}
+            hi = max(with_avg, key=lambda x: float(x["avg_overall_risk"]))
+            return {
+                "fact": fact,
+                "highest": hi,
+                "meta": {"overview_generated_at": (ov.get("meta") or {}).get("overview_generated_at")},
+            }
+        raise ValueError(f"country_facts: unknown fact '{fact}'")
 
     if name == "pillar_level_distribution":
         ov = get_overview()

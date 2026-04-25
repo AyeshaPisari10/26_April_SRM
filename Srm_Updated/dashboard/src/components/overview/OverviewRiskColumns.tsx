@@ -316,7 +316,7 @@ function TopSuppliersList({
         const sid = r.supplier_id
         return axios
           .get<{ alternates?: Array<Record<string, unknown>> }>(
-            `/api/supplier/${encodeURIComponent(sid)}/alternates?ranked=1&live_enrich_top=0&limit=8`,
+            `/api/supplier/${encodeURIComponent(sid)}/alternates?full_pipeline=1&live_cap=0&explain=0&limit=80`,
             { timeout: 120_000 },
           )
           .then((res) => {
@@ -376,7 +376,11 @@ function TopSuppliersList({
                     <p className="text-[10px] font-mono text-slate-400">{r.supplier_id}</p>
                   </div>
                   <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${levelCls}`}>{level}</span>
-                  <span className="shrink-0 text-[11px] font-bold tabular-nums" style={{ color }}>
+                  <span
+                    className="shrink-0 text-[11px] font-bold tabular-nums"
+                    style={{ color }}
+                    title="Portfolio score (0–100) for this pillar — higher means more risk. Alternate “confidence %” applies only to substitute rankings in the Alternates panel."
+                  >
                     {score.toFixed(1)}
                   </span>
                 </div>
@@ -988,6 +992,7 @@ export default function OverviewRiskColumns({
   const [geoMapCountry, setGeoMapCountry] = useState('')
   const [geoMapMaterialClass, setGeoMapMaterialClass] = useState('')
   const [geoMapSubclass, setGeoMapSubclass] = useState('')
+  const [geoMapRiskLevel, setGeoMapRiskLevel] = useState('')
 
   const geoMapFilterOptions = useMemo(() => {
     const countries = new Set<string>()
@@ -1025,8 +1030,12 @@ export default function OverviewRiskColumns({
         (r.material_subclasses || []).some((x) => String(x).trim() === geoMapSubclass),
       )
     }
+    if (geoMapRiskLevel) {
+      const want = geoMapRiskLevel.toUpperCase()
+      rows = rows.filter((r) => String(r.geopolitical_risk_level || '').trim().toUpperCase() === want)
+    }
     return rows
-  }, [filtered, geoMapCountry, geoMapMaterialClass, geoMapSubclass])
+  }, [filtered, geoMapCountry, geoMapMaterialClass, geoMapSubclass, geoMapRiskLevel])
 
   const countryAgg = useMemo(() => buildCountryAggregates(rowsForGeoMap), [rowsForGeoMap])
 
@@ -1170,13 +1179,29 @@ export default function OverviewRiskColumns({
               ))}
             </select>
           </label>
-          {(geoMapCountry || geoMapMaterialClass || geoMapSubclass) && (
+          <label className="flex flex-col gap-0.5 text-[9px] font-semibold uppercase tracking-wide text-slate-500">
+            Map · Geo level
+            <select
+              value={geoMapRiskLevel}
+              onChange={(e) => setGeoMapRiskLevel(e.target.value)}
+              className="max-w-[120px] rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-normal normal-case text-slate-800"
+              title="Filter map aggregation to suppliers at this geopolitical risk level"
+            >
+              <option value="">All levels</option>
+              <option value="LOW">LOW</option>
+              <option value="MEDIUM">MEDIUM</option>
+              <option value="HIGH">HIGH</option>
+              <option value="CRITICAL">CRITICAL</option>
+            </select>
+          </label>
+          {(geoMapCountry || geoMapMaterialClass || geoMapSubclass || geoMapRiskLevel) && (
             <button
               type="button"
               onClick={() => {
                 setGeoMapCountry('')
                 setGeoMapMaterialClass('')
                 setGeoMapSubclass('')
+                setGeoMapRiskLevel('')
               }}
               className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
             >
@@ -1185,8 +1210,8 @@ export default function OverviewRiskColumns({
           )}
         </div>
         <p className="mb-1.5 text-[8px] leading-snug text-slate-400">
-          Map aggregates suppliers in the current overview filters, then optionally narrows by country, material class, or
-          category (subclass from supplier material metadata).
+          Map aggregates suppliers in the current overview filters, then optionally narrows by country, material class,
+          category (subclass), or geopolitical risk level (LOW/MEDIUM/HIGH/CRITICAL).
         </p>
 
         <div className="h-[220px] w-full overflow-hidden rounded-xl border border-slate-100 bg-slate-50">
@@ -1297,7 +1322,7 @@ export default function OverviewRiskColumns({
           scoreKey="financial_risk_score"
           levelKey="financial_risk_level"
           color={ACCENT.fin}
-          title="Top financially stressed"
+          title="Top financial risk"
           fetchAlternates
         />
 
