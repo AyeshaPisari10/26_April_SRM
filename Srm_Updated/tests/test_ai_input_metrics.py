@@ -24,9 +24,10 @@ def test_metrics_supplier_risk_trend_requires_id(client):
 def test_metrics_supplier_risk_trend_shape(client):
     r = client.post(
         "/api/metrics/query",
-        json={"query": "supplier_risk_trend", "params": {"supplier_id": "V001", "limit_points": 5}},
+        json={"query": "supplier_risk_trend", "params": {"supplier_id": "V001", "limit_points": 5, "mode": "full"}},
     )
     assert r.status_code == 200
     j = r.get_json()["result"]
     assert j.get("supplier_id") == "V001"
     assert "trend_direction" in j
+    assert j.get("mode") == "full"

@@ -1219,7 +1219,7 @@ def supplier_po_forward_looking(supplier_id: str):
     now = pd.Timestamp.now(tz=timezone.utc).normalize().tz_localize(None)
     end = now + pd.DateOffset(months=months)
     mask = due.notna() & (due >= now) & (due <= end)
-    win = sub.loc[mask]
+    win = sub.loc[mask].copy()
     line_count = int(len(win))
     po_nums = win.get("po_number")
     distinct_po = int(po_nums.nunique()) if po_nums is not None and len(po_nums) else 0
@@ -1227,6 +1227,51 @@ def supplier_po_forward_looking(supplier_id: str):
     total_val = float(vals.sum()) if len(vals) else 0.0
     if math.isnan(total_val):
         total_val = 0.0
+
+    buckets = {"next_30d": {"line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0},
+               "d30_90d": {"line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0},
+               "beyond_90d": {"line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0}}
+    if not win.empty and "po_due_date" in win.columns:
+        dlines = pd.to_datetime(win["po_due_date"], errors="coerce")
+        days_out = (dlines - now).dt.days
+        win["_days_out"] = days_out
+
+        def _bkt(d) -> str | None:
+            if d is None or (isinstance(d, float) and math.isnan(d)) or pd.isna(d):
+                return None
+            try:
+                fd = float(d)
+            except (TypeError, ValueError):
+                return None
+            if fd <= 30:
+                return "next_30d"
+            if fd <= 90:
+                return "d30_90d"
+            return "beyond_90d"
+
+        win["_bucket"] = win["_days_out"].map(_bkt)
+        for bname in ("next_30d", "d30_90d", "beyond_90d"):
+            sub_w = win[win["_bucket"] == bname]
+            if sub_w.empty:
+                continue
+            bv = pd.to_numeric(sub_w.get("po_value"), errors="coerce") if "po_value" in sub_w.columns else pd.Series(dtype=float)
+            bsum = float(bv.sum()) if len(bv) else 0.0
+            if math.isnan(bsum):
+                bsum = 0.0
+            bpo = sub_w.get("po_number")
+            b_distinct = int(bpo.nunique()) if bpo is not None and len(bpo) else 0
+            buckets[bname]["line_count"] = int(len(sub_w))
+            buckets[bname]["distinct_po_count"] = b_distinct
+            buckets[bname]["total_po_value"] = round(bsum, 2)
+
+    mask_all = due.notna() & (due >= now) & (due <= end)
+    win_all = po.loc[mask_all]
+    vals_all = pd.to_numeric(win_all.get("po_value"), errors="coerce") if "po_value" in win_all.columns else pd.Series(dtype=float)
+    total_port = float(vals_all.sum()) if len(vals_all) else 0.0
+    if math.isnan(total_port):
+        total_port = 0.0
+    pct_of_forward_portfolio = round(100.0 * total_val / total_port, 2) if total_port > 0 else None
+
     return jsonify({
         "supplier_id": sid,
         "months": months,
@@ -1235,6 +1280,9 @@ def supplier_po_forward_looking(supplier_id: str):
         "line_count": line_count,
         "distinct_po_count": distinct_po,
         "total_po_value": round(total_val, 2),
+        "buckets": buckets,
+        "portfolio_forward_po_value_total": round(total_port, 2),
+        "pct_of_forward_portfolio_po_value": pct_of_forward_portfolio,
     })
 
 
@@ -2082,6 +2130,8 @@ def metrics_query():
         params["period_end"] = _qs_pe
     try:
         out = metrics_api.run_query(str(qname), params, srm_root=_HERE, get_overview=_build_overview)
+        if isinstance(out, dict) and out.get("error"):
+            return jsonify(out), 400
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:

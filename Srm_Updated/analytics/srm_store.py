@@ -985,18 +985,26 @@ def supplier_snapshot_trend_metrics(
     supplier_id: str,
     *,
     limit_points: int = 30,
+    on_calendar_day: str | None = None,
 ) -> dict[str, Any]:
     """
     Compare two most recent snapshot rows for one supplier (newest vs previous).
     Returns risk_change (delta overall), trend_direction, and optional per-pillar deltas.
+    When on_calendar_day is YYYY-MM-DD, only snapshots whose captured_at starts with that day are used.
     """
     sid = str(supplier_id).strip()
     if not sid:
         return {"error": "supplier_id required"}
-    rows = list_snapshots(srm_root, supplier_id=sid, limit=max(2, min(int(limit_points), 500)))
+    day = str(on_calendar_day or "").strip()
+    lim = max(2, min(int(limit_points), 500))
+    rows = list_snapshots(srm_root, supplier_id=sid, limit=500 if day else lim)
+    if day:
+        rows = [r for r in rows if str(r.get("captured_at") or "").startswith(day)]
+        rows = rows[:lim]
     if len(rows) < 2:
         return {
             "supplier_id": sid,
+            "on_calendar_day": day or None,
             "points_available": len(rows),
             "risk_change": None,
             "trend_direction": "insufficient_data",
@@ -1041,6 +1049,7 @@ def supplier_snapshot_trend_metrics(
 
     return {
         "supplier_id": sid,
+        "on_calendar_day": day or None,
         "newest_captured_at": newest.get("captured_at"),
         "previous_captured_at": prev.get("captured_at"),
         "newest_source": newest.get("source"),

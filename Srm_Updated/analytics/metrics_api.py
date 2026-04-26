@@ -48,6 +48,23 @@ def _optional_int(v: Any) -> int | None:
         return None
 
 
+def _country_matches_filter(row_country: str | None, filter_country: str) -> bool:
+    """Case-insensitive country filter with a few common synonyms (UK/US)."""
+    want = str(filter_country or "").strip().upper()
+    if not want:
+        return True
+    rc = str(row_country or "").strip().upper()
+    if rc == want:
+        return True
+    uk = frozenset({"UK", "UNITED KINGDOM", "GREAT BRITAIN", "GB"})
+    us = frozenset({"USA", "US", "U.S.", "UNITED STATES"})
+    if want in uk and rc in uk:
+        return True
+    if want in us and rc in us:
+        return True
+    return False
+
+
 def _po_operational_monthly_trend(
     srm_root: Path,
     *,
@@ -240,6 +257,7 @@ def _po_operational_monthly_trend(
 
 
 ALLOWED_QUERIES = frozenset({
+    "metric_explanation",
     "store_health",
     "dependency_risk_breakdown",
     "operational_risk_breakdown",
@@ -251,6 +269,7 @@ ALLOWED_QUERIES = frozenset({
     "snapshot_daily_trend",
     "supplier_snapshot_series",
     "supplier_risk_trend",
+    "supplier_comparison",
     "supplier_subscore_ranking",
     "top_risk_suppliers",
     "country_risk_summary",
@@ -304,6 +323,36 @@ _PILLAR_FOR_GROUP: dict[str, str] = {
     "dep_components": "dependency_risk_score",
 }
 
+# Country codes as stored in supplier_master / overview (uppercase)
+ASIA_COUNTRY_CODES: frozenset[str] = frozenset({
+    "CHINA", "INDIA", "VIETNAM", "INDONESIA", "JAPAN", "KOREA", "SOUTH_KOREA",
+    "TAIWAN", "THAILAND", "SINGAPORE", "MALAYSIA", "PHILIPPINES", "PAKISTAN",
+    "BANGLADESH", "MYANMAR", "CAMBODIA", "LAOS", "NEPAL", "SRI_LANKA", "HONG_KONG",
+})
+
+DEFAULT_TOP_SUPPLIER_LIMIT = 10
+
+
+def _supplier_row_in_asia(row: dict[str, Any]) -> bool:
+    raw_u = str(row.get("country") or "").strip().upper()
+    raw_us = raw_u.replace(" ", "_")
+    return raw_us in ASIA_COUNTRY_CODES or raw_u in ASIA_COUNTRY_CODES
+
+
+def _apply_region_filter(rows: list[dict[str, Any]], region: str | None) -> list[dict[str, Any]]:
+    r = str(region or "").strip().lower()
+    if r != "asia":
+        return rows
+    return [row for row in rows if _supplier_row_in_asia(row)]
+
+
+def _clamp_int(v: Any, default: int, *, lo: int, hi: int) -> int:
+    try:
+        x = int(v)
+    except (TypeError, ValueError):
+        x = default
+    return max(lo, min(hi, x))
+
 
 def run_query(
     name: str,
@@ -314,7 +363,11 @@ def run_query(
 ) -> dict[str, Any]:
     name = (name or "").strip()
     if name not in ALLOWED_QUERIES:
-        raise ValueError(f"unknown query '{name}'; allowed: {sorted(ALLOWED_QUERIES)}")
+        return {
+            "error": "unsupported_query",
+            "query": name,
+            "allowed": sorted(ALLOWED_QUERIES),
+        }
 
     if name == "store_health":
         p = srm_store.db_path(srm_root)
@@ -323,6 +376,50 @@ def run_query(
             "exists": p.exists(),
             "rag_chunks": rag_store.rag_chunk_count(srm_root),
         }
+
+    if name == "metric_explanation":
+        metric = str(params.get("metric") or "").strip().lower()
+        explanations: dict[str, str] = {
+            "financial": (
+                "**Financial risk** blends proxy-listed fundamentals and optional news when live pulls run:\n"
+                "• **Debt** — leverage / solvency stress\n"
+                "• **Liquidity** — short-term coverage\n"
+                "• **Profitability** — margin / earnings quality\n"
+                "• **Volatility** — price / earnings variability\n"
+                "• **Market trend** — directional market pressure on the name\n"
+                "• **News sentiment** — headline risk when available\n\n"
+                "These roll into a **0–100** pillar score (higher = more financial risk), then into overall with the configured pillar weights."
+            ),
+            "operational": (
+                "**Operational risk** is driven from your **PO history** and execution signals:\n"
+                "• **Delivery** — lateness / schedule risk\n"
+                "• **Quality** — defect / deviation pressure\n"
+                "• **Fill rate** — order fulfillment gaps\n"
+                "• **Rejection** — returns / reject intensity\n\n"
+                "Sub-KPIs aggregate into the operational pillar score (**0–100**, higher = worse operational performance)."
+            ),
+            "geopolitical": (
+                "**Geopolitical risk** summarizes **country-level** disruption signals where the supplier operates:\n"
+                "• **Weather severity** — severe weather exposure\n"
+                "• **Earthquake** — seismic risk\n"
+                "• **Disaster alerts** — major incident / alert feeds\n"
+                "• **News / conflict sentiment** — geopolitical headline risk\n\n"
+                "Combined into a **0–100** score (higher = more external disruption risk)."
+            ),
+            "dependency": (
+                "**Dependency risk** measures **portfolio reliance** on the supplier:\n"
+                "• **Spend concentration** — share of spend\n"
+                "• **Single-source materials** — lack of alternates\n"
+                "• **Geographic concentration** — exposure clustering\n"
+                "• **Spend volatility** — swinginess of spend\n"
+                "• **Lead time** — time / schedule concentration\n\n"
+                "Aggregated to **0–100** (higher = harder to substitute or more concentrated)."
+            ),
+        }
+        text = explanations.get(metric)
+        if not text:
+            return {"error": "unknown_metric", "metric": metric, "allowed": sorted(explanations.keys())}
+        return {"metric": metric, "explanation": text}
 
     if name == "operational_risk_breakdown":
         ov = get_overview()
@@ -483,17 +580,27 @@ def run_query(
             ov = {}
         rows = ov.get("suppliers") or []
         crit_n = sum(1 for r in rows if str(r.get("overall_risk_level") or "").upper() == "CRITICAL")
+        count_only = bool(params.get("count_only"))
+        list_suppliers = bool(params.get("list_suppliers"))
         stats["overall_critical_supplier_count"] = int(crit_n)
-        stats["critical_suppliers"] = [
-            {
-                "supplier_id": r.get("supplier_id"),
-                "supplier_name": r.get("supplier_name"),
-                "country": r.get("country"),
-                "overall_risk_score": r.get("overall_risk_score"),
-            }
-            for r in rows
+        stats["count_only"] = count_only
+        stats["list_suppliers"] = list_suppliers
+        crit_rows = [
+            r for r in rows
             if str(r.get("overall_risk_level") or "").upper() == "CRITICAL"
         ]
+        if count_only and not list_suppliers:
+            stats["critical_suppliers"] = []
+        else:
+            stats["critical_suppliers"] = [
+                {
+                    "supplier_id": r.get("supplier_id"),
+                    "supplier_name": r.get("supplier_name"),
+                    "country": r.get("country"),
+                    "overall_risk_score": r.get("overall_risk_score"),
+                }
+                for r in crit_rows
+            ]
         return stats
 
     if name == "combined_auto_alerts_and_critical_alternates":
@@ -586,9 +693,14 @@ def run_query(
     if name == "supplier_snapshot_series":
         sid = str(params.get("supplier_id") or "").strip()
         if not sid:
-            raise ValueError("supplier_id is required for supplier_snapshot_series")
-        lim = int(params.get("limit") or 200)
-        rows = srm_store.list_snapshots(srm_root, supplier_id=sid, limit=lim)
+            return {"error": "invalid_params", "message": "supplier_id is required for supplier_snapshot_series"}
+        lim = _clamp_int(params.get("limit"), 200, lo=1, hi=500)
+        on_day = str(params.get("on_date") or "").strip()
+        fetch_lim = max(lim, 500) if on_day else lim
+        rows = srm_store.list_snapshots(srm_root, supplier_id=sid, limit=fetch_lim)
+        if on_day:
+            rows = [r for r in rows if str(r.get("captured_at") or "").startswith(on_day)]
+            rows = rows[:lim]
         series = []
         for r in reversed(rows):
             series.append(
@@ -603,22 +715,205 @@ def run_query(
                     "dependency_score": r.get("dependency_score"),
                 }
             )
-        return {"supplier_id": sid, "points": series}
+        out: dict[str, Any] = {"supplier_id": sid, "points": series}
+        if on_day:
+            out["on_date"] = on_day
+        return out
 
     if name == "supplier_risk_trend":
         sid = str(params.get("supplier_id") or "").strip()
         if not sid:
-            raise ValueError("supplier_id is required for supplier_risk_trend")
-        lim = int(params.get("limit_points") or 30)
-        return srm_store.supplier_snapshot_trend_metrics(srm_root, sid, limit_points=lim)
+            return {"error": "invalid_params", "message": "supplier_id is required for supplier_risk_trend"}
+        mode = str(params.get("mode") or "full").strip().lower()
+        if mode not in ("full", "day", "range"):
+            mode = "full"
+        on_day = str(params.get("on_date") or "").strip()
+        ds = str(params.get("on_date_start") or "").strip()
+        de = str(params.get("on_date_end") or "").strip()
+        # limit_points accepted for API compatibility; history window uses store cap.
+        rows = srm_store.list_snapshots(srm_root, supplier_id=sid, limit=8000)
+        if not rows:
+            return {
+                "supplier_id": sid,
+                "mode": mode,
+                "trend_direction": "insufficient_data",
+                "trend": "insufficient_data",
+                "trend_arrow": "",
+                "note": "No snapshot history for this supplier.",
+            }
+
+        def _ts(r: dict[str, Any]) -> str:
+            return str(r.get("captured_at") or "")
+
+        def _day_key(r: dict[str, Any]) -> str:
+            t = _ts(r)
+            return t[:10] if len(t) >= 10 else ""
+
+        def _fo(r: dict[str, Any]) -> float | None:
+            v = r.get("overall_score")
+            if v is None:
+                return None
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return None
+            if math.isnan(fv):
+                return None
+            return fv
+
+        def _fk(r: dict[str, Any], k: str) -> float | None:
+            v = r.get(k)
+            if v is None:
+                return None
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return None
+            if math.isnan(fv):
+                return None
+            return fv
+
+        filt = list(rows)
+        if mode == "range" and ds and de:
+            filt = [r for r in rows if ds <= _day_key(r) <= de]
+        elif mode == "day" and on_day:
+            filt = [r for r in rows if _ts(r).startswith(on_day)]
+
+        scores = [_fo(r) for r in filt]
+        scores_valid = [x for x in scores if x is not None]
+        avg_overall = round(sum(scores_valid) / len(scores_valid), 4) if scores_valid else None
+
+        chron = sorted(filt, key=_ts)
+        if len(chron) < 2:
+            out0: dict[str, Any] = {
+                "supplier_id": sid,
+                "mode": mode,
+                "on_date": on_day or None,
+                "on_date_start": ds or None,
+                "on_date_end": de or None,
+                "avg_overall": avg_overall,
+                "points_available": len(filt),
+                "trend_direction": "insufficient_data",
+                "trend": "insufficient_data",
+                "trend_arrow": "",
+                "risk_change": None,
+                "change": None,
+                "note": "Need at least two snapshot rows for this filter to compute first-vs-last trend.",
+            }
+            if mode == "day" and on_day and chron:
+                r0 = chron[0]
+                out0["day_snapshots"] = [{
+                    "captured_at": r0.get("captured_at"),
+                    "overall_score": r0.get("overall_score"),
+                    "performance_score": r0.get("performance_score"),
+                    "financial_score": r0.get("financial_score"),
+                    "geo_score": r0.get("geo_score"),
+                    "dependency_score": r0.get("dependency_score"),
+                }]
+            return out0
+
+        first_r, last_r = chron[0], chron[-1]
+        o_first, o_last = _fo(first_r), _fo(last_r)
+        risk_change = None
+        trend_direction = "flat"
+        if o_first is not None and o_last is not None:
+            risk_change = round(o_last - o_first, 4)
+            if risk_change > 0.5:
+                trend_direction = "worsening"
+            elif risk_change < -0.5:
+                trend_direction = "improving"
+            else:
+                trend_direction = "stable"
+        trend_arrow = ""
+        if trend_direction == "worsening":
+            trend_arrow = "↑"
+        elif trend_direction == "improving":
+            trend_arrow = "↓"
+        elif trend_direction == "stable":
+            trend_arrow = "→"
+
+        pillar_delta: dict[str, float | None] = {}
+        for p in ("performance_score", "financial_score", "geo_score", "dependency_score"):
+            a, b = _fk(last_r, p), _fk(first_r, p)
+            pillar_delta[p] = round(a - b, 4) if a is not None and b is not None else None
+
+        out: dict[str, Any] = {
+            "supplier_id": sid,
+            "mode": mode,
+            "on_date": on_day or None,
+            "on_date_start": ds or None,
+            "on_date_end": de or None,
+            "avg_overall": avg_overall,
+            "points_available": len(filt),
+            "first_captured_at": first_r.get("captured_at"),
+            "last_captured_at": last_r.get("captured_at"),
+            "overall_first": o_first,
+            "overall_last": o_last,
+            "newest_captured_at": last_r.get("captured_at"),
+            "previous_captured_at": first_r.get("captured_at"),
+            "overall_newest": o_last,
+            "overall_previous": o_first,
+            "risk_change": risk_change,
+            "trend_direction": trend_direction,
+            "trend_arrow": trend_arrow,
+            "trend": trend_direction,
+            "pillar_delta": pillar_delta,
+        }
+        try:
+            out["change"] = round(float(risk_change), 2) if risk_change is not None else None
+        except (TypeError, ValueError):
+            out["change"] = None
+        if out.get("change") is not None and float(out["change"]) == 0.0:
+            out["trend"] = "stable"
+            out["trend_direction"] = "stable"
+            out["trend_arrow"] = "→"
+
+        if mode == "day" and on_day:
+            day_snaps = []
+            for r in chron[:40]:
+                day_snaps.append({
+                    "captured_at": r.get("captured_at"),
+                    "overall_score": r.get("overall_score"),
+                    "performance_score": r.get("performance_score"),
+                    "financial_score": r.get("financial_score"),
+                    "geo_score": r.get("geo_score"),
+                    "dependency_score": r.get("dependency_score"),
+                })
+            out["day_snapshots"] = day_snaps
+
+        return out
+
+    if name == "supplier_comparison":
+        raw_ids = params.get("supplier_ids") or []
+        if not isinstance(raw_ids, list) or len(raw_ids) < 2:
+            return {
+                "error": "invalid_params",
+                "message": "supplier_comparison requires supplier_ids with at least 2 entries",
+            }
+        ids_norm = [str(x).strip().upper() for x in raw_ids if str(x).strip()][:50]
+        want = frozenset(ids_norm)
+        ov = get_overview()
+        rows = list(ov.get("suppliers") or [])
+        picked = [r for r in rows if str(r.get("supplier_id") or "").strip().upper() in want]
+        found_ids = {str(r.get("supplier_id") or "").strip().upper() for r in picked}
+        missing = [i for i in ids_norm if i not in found_ids]
+        if not picked:
+            return {
+                "note": "no data",
+                "supplier_ids": ids_norm,
+                "suppliers": [],
+                "missing_supplier_ids": missing,
+            }
+        return {"supplier_ids": ids_norm, "suppliers": picked, "missing_supplier_ids": missing}
 
     if name == "supplier_subscore_ranking":
         group = str(params.get("component_group") or "").strip()
         key = str(params.get("component_key") or "").strip()
         if group not in SUBSCORE_KEYS:
-            raise ValueError(
-                f"component_group must be one of: {', '.join(sorted(SUBSCORE_KEYS))}",
-            )
+            return {
+                "error": "invalid_params",
+                "message": f"component_group must be one of: {', '.join(sorted(SUBSCORE_KEYS))}",
+            }
         allowed = SUBSCORE_KEYS[group]
         # Common LLM mis-keys from natural language ("financial risk", "geopolitical risk")
         _subkey_alias: dict[tuple[str, str], str] = {
@@ -636,9 +931,11 @@ def run_query(
         if key not in allowed and alias_target and alias_target in allowed:
             key = alias_target
         if key not in allowed:
-            raise ValueError(f"component_key '{key}' not allowed for {group}; allowed: {sorted(allowed)}")
-        lim = int(params.get("limit") or 15)
-        lim = max(1, min(lim, 100))
+            return {
+                "error": "invalid_params",
+                "message": f"component_key '{key}' not allowed for {group}; allowed: {sorted(allowed)}",
+            }
+        lim = _clamp_int(params.get("limit"), 15, lo=1, hi=100)
         pillar_key = _PILLAR_FOR_GROUP[group]
         ov = get_overview()
         rows = ov.get("suppliers") or []
@@ -675,8 +972,9 @@ def run_query(
 
     if name == "top_risk_suppliers":
         ov = get_overview()
-        rows = ov.get("suppliers") or []
+        rows = _apply_region_filter(list(ov.get("suppliers") or []), str(params.get("region") or "") or None)
         pillar = str(params.get("pillar") or "overall").strip().lower()
+        country_f = str(params.get("country") or "").strip().upper()
         score_key_map = {
             "overall": "overall_risk_score",
             "operational": "performance_risk_score",
@@ -687,9 +985,22 @@ def run_query(
         }
         score_key = score_key_map.get(pillar, "overall_risk_score")
         level_key = score_key.replace("_score", "_level")
-        lim = int(params.get("limit") or 10)
+        lim = _clamp_int(params.get("limit"), DEFAULT_TOP_SUPPLIER_LIMIT, lo=1, hi=50)
+        countries_set: frozenset[str] | None = None
+        raw_cs = params.get("countries")
+        if isinstance(raw_cs, list) and raw_cs:
+            countries_set = frozenset(str(x).strip().upper() for x in raw_cs if str(x).strip())
+        order = str(params.get("order") or "desc").strip().lower()
+        reverse = str(order) != "asc"
         scored = []
         for r in rows:
+            if country_f:
+                if not _country_matches_filter(str(r.get("country") or ""), country_f):
+                    continue
+            if countries_set is not None:
+                rc = str(r.get("country") or "").strip().upper()
+                if rc not in countries_set:
+                    continue
             v = r.get(score_key)
             if v is None:
                 continue
@@ -706,12 +1017,23 @@ def run_query(
                 "score": round(fv, 2),
                 "level": str(r.get(level_key) or "").upper(),
             })
-        scored.sort(key=lambda x: -x["score"])
-        return {"pillar": pillar, "score_field": score_key, "suppliers": scored[:lim]}
+        scored.sort(key=lambda x: x["score"], reverse=reverse)
+        out: dict[str, Any] = {
+            "pillar": pillar,
+            "score_field": score_key,
+            "suppliers": scored[:lim],
+            "order": "asc" if not reverse else "desc",
+        }
+        if country_f:
+            out["country_filter"] = country_f
+        if countries_set is not None:
+            out["countries_filter"] = sorted(countries_set)
+        return out
 
     if name == "country_risk_summary":
         ov = get_overview()
-        rows = ov.get("suppliers") or []
+        region = str(params.get("region") or "").strip().lower()
+        rows = _apply_region_filter(list(ov.get("suppliers") or []), region or None)
         by_country: dict[str, dict[str, Any]] = {}
         for r in rows:
             c = str(r.get("country") or "Unknown").strip() or "Unknown"
@@ -740,11 +1062,25 @@ def run_query(
                 "levels": info["levels"],
             })
         result_list.sort(key=lambda x: -(x["high_critical_count"]))
-        return {"countries": result_list}
+        fc = params.get("focus_countries")
+        if isinstance(fc, list) and fc:
+            want = {str(x).strip().upper() for x in fc if str(x).strip()}
+            result_list = [x for x in result_list if str(x.get("country") or "").upper() in want]
+        if not result_list:
+            return {
+                "note": "no data",
+                "countries": [],
+                "focus_countries": fc if isinstance(fc, list) else None,
+            }
+        out_cr: dict[str, Any] = {"countries": result_list, "focus_countries": fc if isinstance(fc, list) else None}
+        if params.get("comparison"):
+            out_cr["comparison"] = True
+        return out_cr
 
     if name == "country_facts":
         ov = get_overview()
-        rows = ov.get("suppliers") or []
+        region = str(params.get("region") or "").strip().lower()
+        rows = _apply_region_filter(list(ov.get("suppliers") or []), region or None)
         fact = str(params.get("fact") or "").strip().lower()
         by_country: dict[str, dict[str, Any]] = {}
         for r in rows:
@@ -798,9 +1134,21 @@ def run_query(
             return {
                 "fact": fact,
                 "highest": hi,
+                "region": region or None,
                 "meta": {"overview_generated_at": (ov.get("meta") or {}).get("overview_generated_at")},
             }
-        raise ValueError(f"country_facts: unknown fact '{fact}'")
+        if fact == "avg_overall_min":
+            with_avg = [x for x in result_list if x.get("avg_overall_risk") is not None]
+            if not with_avg:
+                return {"fact": fact, "lowest": None, "region": region or None, "meta": {"overview_generated_at": (ov.get("meta") or {}).get("overview_generated_at")}}
+            lo = min(with_avg, key=lambda x: float(x["avg_overall_risk"]))
+            return {
+                "fact": fact,
+                "lowest": lo,
+                "region": region or None,
+                "meta": {"overview_generated_at": (ov.get("meta") or {}).get("overview_generated_at")},
+            }
+        return {"error": "invalid_params", "message": f"country_facts: unknown fact '{fact}'"}
 
     if name == "pillar_level_distribution":
         ov = get_overview()
@@ -820,6 +1168,13 @@ def run_query(
                 if lv in d:
                     d[lv] += 1
             dist[label] = d
+        if bool(params.get("compare_financial_operational")):
+            return {
+                "total_suppliers": len(rows),
+                "comparison_financial_operational": True,
+                "operational": dist.get("operational", {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}),
+                "financial": dist.get("financial", {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}),
+            }
         out: dict[str, Any] = {"total_suppliers": len(rows), "distributions": dist}
         pf = str(params.get("pillar") or "").strip().lower()
         lf = str(params.get("level") or "").strip().upper()
@@ -850,16 +1205,41 @@ def run_query(
         }
         level_key2 = level_key_map.get(pillar, "overall_risk_level")
         score_key2 = score_key_map2.get(pillar, "overall_risk_score")
+        country_f = str(params.get("country") or "").strip().upper()
+        _sub_keys: dict[str, tuple[str, tuple[str, ...]]] = {
+            "operational": ("perf_components", ("delivery_risk", "quality_risk", "fill_rate_risk", "rejection_risk")),
+            "financial": ("fin_components", (
+                "debt_risk", "liquidity_risk", "profitability_risk", "volatility_risk",
+                "market_trend_risk", "news_sentiment_risk",
+            )),
+            "geopolitical": ("geo_components", (
+                "weather_severity_risk", "earthquake_risk", "disaster_alert_risk", "news_sentiment_risk",
+            )),
+            "dependency": ("dep_components", (
+                "spend_concentration_risk", "material_single_source_risk", "geographic_concentration_risk",
+                "spend_volatility_risk", "lead_time_risk",
+            )),
+            "overall": ("", ()),
+        }
+        comp_grp, sk_list = _sub_keys.get(pillar, ("", ()))
         out_rows: list[dict[str, Any]] = []
         for r in rows:
+            if country_f:
+                if not _country_matches_filter(str(r.get("country") or ""), country_f):
+                    continue
             lv = str(r.get(level_key2) or "").upper()
             if lv == want_lv:
-                out_rows.append({
+                row_out: dict[str, Any] = {
                     "supplier_id": r.get("supplier_id"),
                     "supplier_name": r.get("supplier_name"),
                     "country": r.get("country"),
                     "score": r.get(score_key2),
-                })
+                }
+                if comp_grp and sk_list:
+                    comp = r.get(comp_grp)
+                    if isinstance(comp, dict):
+                        row_out["sub_kpis"] = {k: comp.get(k) for k in sk_list}
+                out_rows.append(row_out)
         high_first = want_lv in ("CRITICAL", "HIGH")
 
         def _row_sort_key(x: dict[str, Any]) -> tuple[float, str]:
@@ -868,7 +1248,10 @@ def run_query(
             return (-sc, sid) if high_first else (sc, sid)
 
         out_rows.sort(key=_row_sort_key)
-        return {"pillar": pillar, "level": want_lv, "count": len(out_rows), "suppliers": out_rows}
+        out_cs: dict[str, Any] = {"pillar": pillar, "level": want_lv, "count": len(out_rows), "suppliers": out_rows}
+        if country_f:
+            out_cs["country_filter"] = country_f
+        return out_cs
 
     if name == "multi_pillar_critical":
         ov = get_overview()
@@ -943,8 +1326,8 @@ def run_query(
 
         sid = str(params.get("supplier_id") or "").strip()
         if not sid:
-            raise ValueError("supplier_id is required for ranked_alternates_for_supplier")
-        lim = max(1, min(int(params.get("limit") or 20), 50))
+            return {"error": "invalid_params", "message": "supplier_id is required for ranked_alternates_for_supplier"}
+        lim = _clamp_int(params.get("limit"), 20, lo=1, hi=50)
         mc = params.get("material_code")
         mc = str(mc).strip() if mc else None
         fp = params.get("full_pipeline", True)
@@ -1036,75 +1419,141 @@ def run_query(
 
     if name == "supplier_trend_movers":
         direction = str(params.get("direction") or "worsening").strip().lower()
-        lim = int(params.get("limit") or 15)
-        trend_pts = srm_store.snapshot_portfolio_trend(srm_root, limit_points=5)
-        if len(trend_pts) < 2:
-            return {"direction": direction, "count": 0, "suppliers": [],
-                    "note": "Not enough snapshots to detect trends. Need at least 2 portfolio snapshots."}
-        latest_ts = trend_pts[0].get("captured_at", "")
-        prev_ts = trend_pts[1].get("captured_at", "")
-        latest_rows = srm_store.list_snapshots(
-            srm_root, captured_after=prev_ts, limit=2000
-        )
-        latest_by_id: dict[str, dict] = {}
-        prev_by_id: dict[str, dict] = {}
-        for r in latest_rows:
-            sid = r.get("supplier_id")
-            ts = r.get("captured_at", "")
-            if not sid:
-                continue
-            if ts >= latest_ts:
-                latest_by_id.setdefault(sid, r)
-            elif ts >= prev_ts and ts < latest_ts:
-                prev_by_id.setdefault(sid, r)
-        if not latest_by_id or not prev_by_id:
-            all_rows = srm_store.list_snapshots(srm_root, limit=5000)
-            ts_set: set[str] = set()
-            for r in all_rows:
-                ts_set.add(r.get("captured_at", ""))
-            sorted_ts = sorted(ts_set, reverse=True)
-            if len(sorted_ts) < 2:
-                return {"direction": direction, "count": 0, "suppliers": [],
-                        "note": "Only one snapshot batch exists — cannot compare."}
-            t_latest = sorted_ts[0]
-            t_prev = sorted_ts[1]
-            latest_by_id = {}
-            prev_by_id = {}
-            for r in all_rows:
+        lim = _clamp_int(params.get("limit"), 15, lo=1, hi=50)
+        mode = str(params.get("mode") or "full").strip().lower()
+        on_date = str(params.get("on_date") or "").strip()
+        if direction not in ("improving", "worsening"):
+            return {"direction": direction, "count": 0, "suppliers": [], "note": "direction must be 'improving' or 'worsening'"}
+
+        def _rows_for_day(rows: list[dict[str, Any]], day: str) -> list[dict[str, Any]]:
+            if not day:
+                return rows
+            return [r for r in rows if str(r.get("captured_at") or "").startswith(day)]
+
+        deltas: list[dict[str, Any]] = []
+
+        if mode == "recent":
+            trend_pts = srm_store.snapshot_portfolio_trend(srm_root, limit_points=40)
+            if on_date:
+                trend_pts = [p for p in trend_pts if str(p.get("captured_at") or "").startswith(on_date)]
+            if len(trend_pts) < 2:
+                return {
+                    "direction": direction,
+                    "mode": mode,
+                    "on_date": on_date or None,
+                    "count": 0,
+                    "suppliers": [],
+                    "note": (
+                        f"Need at least two snapshot batches{(' on ' + on_date) if on_date else ''} for recent comparison."
+                    ),
+                }
+            latest_ts = trend_pts[0].get("captured_at", "")
+            prev_ts = trend_pts[1].get("captured_at", "")
+            latest_rows = srm_store.list_snapshots(srm_root, captured_after=prev_ts, limit=2000)
+            latest_rows = _rows_for_day(latest_rows, on_date)
+            latest_by_id: dict[str, dict] = {}
+            prev_by_id: dict[str, dict] = {}
+            for r in latest_rows:
                 sid = r.get("supplier_id")
                 ts = r.get("captured_at", "")
-                if sid and ts == t_latest:
+                if not sid:
+                    continue
+                if ts >= latest_ts:
                     latest_by_id.setdefault(sid, r)
-                elif sid and ts == t_prev:
+                elif ts >= prev_ts and ts < latest_ts:
                     prev_by_id.setdefault(sid, r)
-        deltas: list[dict] = []
-        for sid, curr_r in latest_by_id.items():
-            prev_r = prev_by_id.get(sid)
-            if not prev_r:
-                continue
-            try:
-                curr = float(curr_r.get("overall_score", 0))
-                prev = float(prev_r.get("overall_score", 0))
-            except (TypeError, ValueError):
-                continue
-            delta = curr - prev
-            if abs(delta) < 0.01:
-                continue
-            deltas.append({
-                "supplier_id": sid,
-                "supplier_name": curr_r.get("supplier_name", sid),
-                "current_score": round(curr, 2),
-                "previous_score": round(prev, 2),
-                "delta": round(delta, 2),
-                "current_level": curr_r.get("overall_level", ""),
-            })
+            if not latest_by_id or not prev_by_id:
+                all_rows = srm_store.list_snapshots(srm_root, limit=5000)
+                all_rows = _rows_for_day(all_rows, on_date)
+                ts_set: set[str] = set()
+                for r in all_rows:
+                    ts_set.add(str(r.get("captured_at") or ""))
+                sorted_ts = sorted(ts_set, reverse=True)
+                if len(sorted_ts) < 2:
+                    return {
+                        "direction": direction,
+                        "mode": mode,
+                        "on_date": on_date or None,
+                        "count": 0,
+                        "suppliers": [],
+                        "note": "Only one snapshot batch in scope — cannot compare recent vs previous.",
+                    }
+                t_latest = sorted_ts[0]
+                t_prev = sorted_ts[1]
+                latest_by_id = {}
+                prev_by_id = {}
+                for r in all_rows:
+                    sid = r.get("supplier_id")
+                    ts = r.get("captured_at", "")
+                    if sid and ts == t_latest:
+                        latest_by_id.setdefault(sid, r)
+                    elif sid and ts == t_prev:
+                        prev_by_id.setdefault(sid, r)
+            for sid, curr_r in latest_by_id.items():
+                prev_r = prev_by_id.get(sid)
+                if not prev_r:
+                    continue
+                try:
+                    curr = float(curr_r.get("overall_score", 0))
+                    prev = float(prev_r.get("overall_score", 0))
+                except (TypeError, ValueError):
+                    continue
+                delta = curr - prev
+                if abs(delta) < 0.01:
+                    continue
+                deltas.append({
+                    "supplier_id": sid,
+                    "supplier_name": curr_r.get("supplier_name", sid),
+                    "current_score": round(curr, 2),
+                    "previous_score": round(prev, 2),
+                    "delta": round(delta, 2),
+                    "current_level": curr_r.get("overall_level", ""),
+                })
+        else:
+            # full history: earliest vs latest overall score per supplier (optional calendar-day filter).
+            all_rows = srm_store.list_snapshots(srm_root, limit=12000)
+            all_rows = _rows_for_day(all_rows, on_date)
+            by_sid: dict[str, list[tuple[str, float, dict[str, Any]]]] = {}
+            for r in all_rows:
+                sid = r.get("supplier_id")
+                if not sid:
+                    continue
+                ts = str(r.get("captured_at") or "")
+                try:
+                    sc = float(r.get("overall_score"))
+                except (TypeError, ValueError):
+                    continue
+                if math.isnan(sc):
+                    continue
+                by_sid.setdefault(str(sid), []).append((ts, sc, r))
+            for sid, series in by_sid.items():
+                series.sort(key=lambda x: x[0])
+                if len(series) < 2:
+                    continue
+                first_sc = series[0][1]
+                last_sc = series[-1][1]
+                last_r = series[-1][2]
+                delta = last_sc - first_sc
+                if abs(delta) < 0.01:
+                    continue
+                deltas.append({
+                    "supplier_id": sid,
+                    "supplier_name": last_r.get("supplier_name", sid),
+                    "current_score": round(last_sc, 2),
+                    "previous_score": round(first_sc, 2),
+                    "delta": round(delta, 2),
+                    "current_level": last_r.get("overall_level", ""),
+                })
+
         if direction == "improving":
             deltas = [d for d in deltas if d["delta"] < 0]
             deltas.sort(key=lambda x: x["delta"])
-        else:
+            return {"direction": direction, "mode": mode, "on_date": on_date or None, "count": len(deltas), "suppliers": deltas[:lim]}
+        if direction == "worsening":
             deltas = [d for d in deltas if d["delta"] > 0]
             deltas.sort(key=lambda x: -x["delta"])
-        return {"direction": direction, "count": len(deltas), "suppliers": deltas[:lim]}
+            return {"direction": direction, "mode": mode, "on_date": on_date or None, "count": len(deltas), "suppliers": deltas[:lim]}
+        return {"direction": direction, "mode": mode, "on_date": on_date or None, "count": 0, "suppliers": []}
 
     if name == "risk_scores_export":
         return {"export_path": "/api/export/risk-scores.csv"}

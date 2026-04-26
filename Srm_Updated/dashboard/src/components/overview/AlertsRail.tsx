@@ -182,6 +182,83 @@ function buildSyntheticAlertContext(row: SupplierRow): Record<string, unknown> {
   }
 }
 
+function recommendedActionsList(): string[] {
+  return [
+    'Identify alternate suppliers and validate material overlap',
+    'Enable dual sourcing or split awards where feasible',
+    'Review contingency plans and safety stock for affected materials',
+    'Monitor weekly until overall risk exits CRITICAL',
+  ]
+}
+
+/** Single-pillar CRITICAL imbalance (executive scan). */
+function pillarImbalanceInsight(row: SupplierRow | undefined): string | null {
+  if (!row) return null
+  const L = (v: unknown) => String(v ?? '').trim().toUpperCase()
+  const perf = L(row.performance_risk_level)
+  const fin = L(row.financial_risk_level)
+  const geo = L(row.geopolitical_risk_level)
+  const dep = L(row.dependency_risk_level)
+  const isC = (x: string) => x === 'CRITICAL'
+  const flags = [
+    isC(perf) && 'operational',
+    isC(fin) && 'financial',
+    isC(geo) && 'geopolitical',
+    isC(dep) && 'dependency',
+  ].filter(Boolean) as string[]
+  if (flags.length !== 1) return null
+  const only = flags[0]
+  const map: Record<string, string> = {
+    dependency:
+      'Only **dependency** is CRITICAL → elevated **single-point / concentration** failure risk. Prioritize dual sourcing and alternate qualification.',
+    financial:
+      'Only **financial** is CRITICAL → stress may be **balance-sheet / market** driven; tighten payment terms and monitor counterparties.',
+    operational:
+      'Only **operational** is CRITICAL → **execution / PO** risk dominates; focus on shipment assurance and quality containment.',
+    geopolitical:
+      'Only **geopolitical** is CRITICAL → **country / disruption** exposure dominates; validate logistics lanes and incident monitoring.',
+  }
+  return map[only] ?? null
+}
+
+function forwardRiskExposureLabel(
+  row: SupplierRow | undefined,
+  totalPoValue: number,
+): { band: string; detail: string } {
+  const lv = String(row?.overall_risk_level ?? '').toUpperCase()
+  const highVal = totalPoValue >= 25_000_000
+  if (lv === 'CRITICAL' && highVal) {
+    return { band: 'CRITICAL exposure', detail: 'High open PO value with CRITICAL overall risk — treat as priority mitigation.' }
+  }
+  if (lv === 'CRITICAL') {
+    return { band: 'HIGH exposure', detail: 'CRITICAL overall risk on forward commitments — escalation recommended.' }
+  }
+  if (lv === 'HIGH' && highVal) {
+    return { band: 'ELEVATED exposure', detail: 'Material forward value with HIGH overall risk — schedule mitigation review.' }
+  }
+  return { band: 'Standard monitoring', detail: 'Forward PO exposure in line with routine review.' }
+}
+
+function disruptionImpactSimulation(row: SupplierRow | undefined): { production: string; altReadiness: string; impact: string } {
+  const lv = String(row?.overall_risk_level ?? '').toUpperCase()
+  const dep = String(row?.dependency_risk_level ?? '').toUpperCase()
+  const prod = lv === 'CRITICAL' ? 'HIGH' : lv === 'HIGH' ? 'ELEVATED' : 'MODERATE'
+  const alt = dep === 'CRITICAL' ? 'LOW' : dep === 'HIGH' ? 'MODERATE' : 'MODERATE'
+  const impact = lv === 'CRITICAL' ? 'Severe' : lv === 'HIGH' ? 'Significant' : 'Moderate'
+  return { production: prod, altReadiness: alt, impact }
+}
+
+function mitigationActionHint(row: SupplierRow | undefined, totalPoValue: number): string {
+  const lv = String(row?.overall_risk_level ?? '').toUpperCase()
+  if (lv === 'CRITICAL' && totalPoValue >= 25_000_000) {
+    return '**Priority mitigation:** high forward value + CRITICAL risk — executive review and alternate activation.'
+  }
+  if (lv === 'CRITICAL') {
+    return '**Action:** CRITICAL risk — accelerate alternate qualification and tighten delivery confirmations.'
+  }
+  return '**Action:** track execution; expand alternates if dates slip or scores worsen.'
+}
+
 function riskScoreDisplay(a: AlertRecord): string | null {
   // Match overview / Alternates panel: raw overall risk from batch merge.
   // priority_score is trend-adjusted (risk × factor) for queue ranking only — do not show as "risk score".
@@ -412,6 +489,8 @@ function PillarBar({ label, score, level }: { label: string; score: number; leve
 }
 
 
+type PoBucket = { line_count?: number; distinct_po_count?: number; total_po_value?: number }
+
 type PoForwardResponse = {
   line_count?: number
   distinct_po_count?: number
@@ -419,6 +498,9 @@ type PoForwardResponse = {
   months?: number
   window_start?: string
   window_end?: string
+  buckets?: { next_30d?: PoBucket; d30_90d?: PoBucket; beyond_90d?: PoBucket }
+  portfolio_forward_po_value_total?: number
+  pct_of_forward_portfolio_po_value?: number | null
 }
 
 function AlertExpandedContent({
@@ -535,34 +617,64 @@ function AlertExpandedContent({
 
   const spend = numOrUndef(supplierRow?.spend_share_pct)
 
-  const poFwdBlock = (() => {
-    if (poFwdLoading) {
-      return { lines: ['Loading forward order exposure…'] as string[], paras: [] as string[] }
+  const imbalanceLine = pillarImbalanceInsight(supplierRow)
+
+  type PoFwdLoaded = {
+    kind: 'loaded'
+    mos: number
+    orders: number
+    lineItems: number
+    money: string
+    buckets: {
+      n30: { orders: number; lines: number; valueLabel: string }
+      n3090: { orders: number; lines: number; valueLabel: string }
+      n90: { orders: number; lines: number; valueLabel: string }
     }
-    if (!poFwd) return { lines: [] as string[], paras: [] as string[] }
+    riskExp: { band: string; detail: string }
+    sim: { production: string; altReadiness: string; impact: string }
+    pct: number | null | undefined
+    actionHint: string
+  }
+  type PoFwdState = { kind: 'loading' } | { kind: 'absent' } | { kind: 'nodata'; mos: number } | PoFwdLoaded
+
+  const poFwdContent: PoFwdState = (() => {
+    if (poFwdLoading) return { kind: 'loading' }
+    if (!poFwd) return { kind: 'absent' }
     const lineItems = typeof poFwd.line_count === 'number' ? poFwd.line_count : 0
     const orders = typeof poFwd.distinct_po_count === 'number' ? poFwd.distinct_po_count : 0
     const val = typeof poFwd.total_po_value === 'number' ? poFwd.total_po_value : 0
     const mos = typeof poFwd.months === 'number' ? poFwd.months : 6
     const money = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(val)
     if (lineItems === 0 && val === 0) {
-      return {
-        lines: [
-          `No scheduled purchase orders with due dates in the next ${mos} months appear for this supplier in the enriched PO dataset.`,
-        ],
-        paras: [
-          'If you expected coverage, confirm supplier IDs match between the risk overview and PO file, and that due dates are populated.',
-        ],
-      }
+      return { kind: 'nodata', mos }
     }
-    const head: string[] = [
-      `Forward orders (next ${mos} months): about ${orders} distinct purchase order${orders === 1 ? '' : 's'}, ${lineItems} order line${lineItems === 1 ? '' : 's'}, roughly ${money} in recorded order value (po_value in your PO file).`,
-    ]
-    const impact: string[] = [
-      'When a supplier sits in the **overall CRITICAL** band, these open commitments mean execution risk is elevated: delays, partial shipments, or failure can disrupt the materials tied to those orders. ',
-      'Treat the amounts as **exposure to reschedule / qualify alternates**, not a prediction of loss — use the alternates panel for ranked substitutes and timelines.',
-    ]
-    return { lines: head, paras: impact }
+    const b = poFwd.buckets
+    const fmtB = (pb: PoBucket | undefined) => {
+      const o = typeof pb?.distinct_po_count === 'number' ? pb.distinct_po_count : 0
+      const li = typeof pb?.line_count === 'number' ? pb.line_count : 0
+      const v = typeof pb?.total_po_value === 'number' ? pb.total_po_value : 0
+      const m = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(v)
+      return { orders: o, lines: li, valueLabel: m }
+    }
+    const riskExp = forwardRiskExposureLabel(supplierRow, val)
+    const sim = disruptionImpactSimulation(supplierRow)
+    const pct = poFwd.pct_of_forward_portfolio_po_value
+    return {
+      kind: 'loaded',
+      mos,
+      orders,
+      lineItems,
+      money,
+      buckets: {
+        n30: fmtB(b?.next_30d),
+        n3090: fmtB(b?.d30_90d),
+        n90: fmtB(b?.beyond_90d),
+      },
+      riskExp,
+      sim,
+      pct,
+      actionHint: mitigationActionHint(supplierRow, val),
+    }
   })()
 
   return (
@@ -588,6 +700,21 @@ function AlertExpandedContent({
           Overall {Number(supplierRow.overall_risk_score).toFixed(1)}/100 (live portfolio) · open the alternates panel for ranked substitutes.
         </p>
       ) : null}
+      <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 space-y-2">
+        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Recommended actions</p>
+        <ol className="list-decimal list-inside text-[11px] text-slate-700 space-y-1">
+          {recommendedActionsList().map((t) => (
+            <li key={t}>{t}</li>
+          ))}
+        </ol>
+        {imbalanceLine ? (
+          <p className="text-[11px] leading-relaxed text-amber-900 bg-amber-50/90 border border-amber-100 rounded-md px-2 py-1.5">
+            <span className="font-bold">Insight · </span>
+            {imbalanceLine.replace(/\*\*/g, '')}
+          </p>
+        ) : null}
+      </div>
+
       {/* Why this alert */}
       <div>
         <div className="flex items-center gap-2 mb-2">
@@ -647,16 +774,96 @@ function AlertExpandedContent({
         </div>
       )}
 
-      {(poFwdBlock.lines.length > 0 || poFwdBlock.paras.length > 0) ? (
-        <div className="rounded-lg border border-indigo-100 bg-gradient-to-br from-indigo-50/80 to-white px-3 py-3 space-y-2">
+      {poFwdContent.kind === 'nodata' ? (
+        <div className="rounded-lg border border-indigo-100 bg-gradient-to-br from-indigo-50/80 to-white px-3 py-3 space-y-1">
           <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-900">Forward purchase orders</p>
-          {poFwdBlock.lines.map((t, i) => (
-            <p key={i} className="text-xs leading-relaxed text-slate-800">{t}</p>
-          ))}
-          {poFwdBlock.paras.map((t, i) => (
-            <p key={`p-${i}`} className="text-[11px] leading-relaxed text-slate-600">{t}</p>
-          ))}
+          <p className="text-xs text-slate-700">
+            No scheduled PO lines with due dates in the next {poFwdContent.mos} months for this supplier in the enriched dataset.
+          </p>
+          <p className="text-[11px] text-slate-500">
+            Confirm supplier IDs match the PO file and that <code className="text-[10px]">po_due_date</code> is populated.
+          </p>
         </div>
+      ) : null}
+      {poFwdContent.kind === 'loaded' ? (
+        <div className="rounded-lg border border-indigo-100 bg-gradient-to-br from-indigo-50/80 to-white px-3 py-3 space-y-3">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-900">Forward purchase orders</p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <div className="rounded-md border border-indigo-100/80 bg-white/90 p-2">
+              <p className="text-[9px] font-bold uppercase text-indigo-800">Risk-weighted exposure</p>
+              <p className="text-[11px] font-semibold text-slate-900 mt-1">{poFwdContent.riskExp.band}</p>
+              <p className="text-[10px] text-slate-600 mt-0.5">{poFwdContent.riskExp.detail}</p>
+              <p className="text-[11px] mt-2 tabular-nums">
+                <span className="text-slate-500">Total value · </span>
+                <span className="font-bold text-slate-900">{poFwdContent.money}</span>
+              </p>
+              <p className="text-[10px] text-slate-600">
+                Overall ·{' '}
+                <span className="font-semibold">{String(supplierRow?.overall_risk_level ?? '—').toUpperCase() || '—'}</span>
+              </p>
+            </div>
+            <div className="rounded-md border border-indigo-100/80 bg-white/90 p-2">
+              <p className="text-[9px] font-bold uppercase text-indigo-800">Portfolio context</p>
+              {poFwdContent.pct != null ? (
+                <p className="text-[11px] mt-1 text-slate-800">
+                  <span className="font-bold tabular-nums text-indigo-900">{poFwdContent.pct}%</span> of total forward PO
+                  value (all suppliers, same window){' '}
+                  <span className="text-slate-500">— highlights concentration in open commitments.</span>
+                </p>
+              ) : (
+                <p className="text-[11px] mt-1 text-slate-500">Portfolio share not available (no forward PO total).</p>
+              )}
+              {spend != null ? (
+                <p className="text-[10px] text-slate-600 mt-1">
+                  Overview spend share (filtered portfolio): <span className="font-semibold tabular-nums">{spend.toFixed(2)}%</span>
+                </p>
+              ) : null}
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-800">
+            Next <strong>{poFwdContent.mos}</strong> months:{' '}
+            <strong>{poFwdContent.orders}</strong> PO{poFwdContent.orders === 1 ? '' : 's'}, <strong>{poFwdContent.lineItems}</strong>{' '}
+            line{poFwdContent.lineItems === 1 ? '' : 's'}, <strong>{poFwdContent.money}</strong> recorded value.
+          </p>
+          <div className="rounded-md border border-slate-100 bg-slate-50/80 p-2">
+            <p className="text-[9px] font-bold uppercase text-slate-600 mb-1.5">Delivery risk window</p>
+            <ul className="text-[10px] text-slate-700 space-y-1 tabular-nums">
+              <li>
+                Next 30 days: <strong>{poFwdContent.buckets.n30.orders}</strong> POs · {poFwdContent.buckets.n30.lines} lines ·{' '}
+                {poFwdContent.buckets.n30.valueLabel}
+              </li>
+              <li>
+                30–90 days: <strong>{poFwdContent.buckets.n3090.orders}</strong> POs · {poFwdContent.buckets.n3090.lines} lines ·{' '}
+                {poFwdContent.buckets.n3090.valueLabel}
+              </li>
+              <li>
+                &gt;90 days: <strong>{poFwdContent.buckets.n90.orders}</strong> POs · {poFwdContent.buckets.n90.lines} lines ·{' '}
+                {poFwdContent.buckets.n90.valueLabel}
+              </li>
+            </ul>
+          </div>
+          <div className="rounded-md border border-rose-100 bg-rose-50/50 p-2">
+            <p className="text-[9px] font-bold uppercase text-rose-900 mb-1">If disruption occurs (scenario)</p>
+            <ul className="text-[10px] text-slate-800 space-y-0.5">
+              <li>
+                Production delay risk: <strong>{poFwdContent.sim.production}</strong>
+              </li>
+              <li>
+                Alternate readiness: <strong>{poFwdContent.sim.altReadiness}</strong>
+              </li>
+              <li>
+                Estimated impact: <strong>{poFwdContent.sim.impact}</strong>
+              </li>
+            </ul>
+          </div>
+          <p className="text-[11px] text-slate-700 leading-relaxed">{poFwdContent.actionHint.replace(/\*\*/g, '')}</p>
+          <p className="text-[10px] text-slate-500">
+            Amounts are exposure to reschedule / qualify alternates — not predicted loss. Use alternates for ranked substitutes.
+          </p>
+        </div>
+      ) : null}
+      {poFwdContent.kind === 'loading' ? (
+        <div className="rounded-lg border border-indigo-100 bg-indigo-50/40 px-3 py-2 text-[11px] text-slate-600">Loading forward order exposure…</div>
       ) : null}
 
       {/* Loss / exposure */}

@@ -273,6 +273,68 @@ type AltSnip = {
   pipeline_final_score?: number
 }
 
+/** Sub-KPI columns shown under each top supplier row (matches assistant / deep-dive metrics). */
+export type TopSupplierSubKpiSpec = {
+  comp: keyof SupplierRow
+  keys: { key: string; label: string }[]
+}
+
+export const TOP_SUPPLIER_SUBKPI_BY_PILLAR: Record<string, TopSupplierSubKpiSpec> = {
+  operational: {
+    comp: 'perf_components',
+    keys: [
+      { key: 'delivery_risk', label: 'Del' },
+      { key: 'quality_risk', label: 'Qual' },
+      { key: 'fill_rate_risk', label: 'Fill' },
+      { key: 'rejection_risk', label: 'Rej' },
+    ],
+  },
+  financial: {
+    comp: 'fin_components',
+    keys: [
+      { key: 'debt_risk', label: 'Debt' },
+      { key: 'liquidity_risk', label: 'Liq' },
+      { key: 'profitability_risk', label: 'Prof' },
+      { key: 'volatility_risk', label: 'Vol' },
+      { key: 'market_trend_risk', label: 'Mkt' },
+      { key: 'news_sentiment_risk', label: 'News' },
+    ],
+  },
+  geopolitical: {
+    comp: 'geo_components',
+    keys: [
+      { key: 'weather_severity_risk', label: 'Wx' },
+      { key: 'earthquake_risk', label: 'Eq' },
+      { key: 'disaster_alert_risk', label: 'Dis' },
+      { key: 'news_sentiment_risk', label: 'War' },
+    ],
+  },
+  dependency: {
+    comp: 'dep_components',
+    keys: [
+      { key: 'spend_concentration_risk', label: 'Spend' },
+      { key: 'material_single_source_risk', label: '1-src' },
+      { key: 'geographic_concentration_risk', label: 'Geo' },
+      { key: 'spend_volatility_risk', label: 'Vol' },
+      { key: 'lead_time_risk', label: 'LT' },
+    ],
+  },
+}
+
+export function formatSubKpiLine(r: SupplierRow, spec: TopSupplierSubKpiSpec | undefined): string | null {
+  if (!spec) return null
+  const comp = r[spec.comp] as Record<string, unknown> | undefined
+  if (!comp || typeof comp !== 'object') return null
+  const parts: string[] = []
+  for (const { key, label } of spec.keys) {
+    const v = comp[key]
+    const s =
+      typeof v === 'number' && !Number.isNaN(v) ? v.toFixed(1) : '—'
+    parts.push(`${label} ${s}`)
+  }
+  return parts.join(' · ')
+}
+
 function TopSuppliersList({
   rows,
   scoreKey,
@@ -280,6 +342,7 @@ function TopSuppliersList({
   color,
   title,
   fetchAlternates = false,
+  subKpiSpec,
 }: {
   rows: SupplierRow[]
   scoreKey: keyof SupplierRow
@@ -287,6 +350,8 @@ function TopSuppliersList({
   color: string
   title: string
   fetchAlternates?: boolean
+  /** When set, show component sub-scores for this pillar under each supplier. */
+  subKpiSpec?: TopSupplierSubKpiSpec
 }) {
   const sorted = useMemo(() => {
     return [...rows]
@@ -384,6 +449,14 @@ function TopSuppliersList({
                     {score.toFixed(1)}
                   </span>
                 </div>
+                {(() => {
+                  const subLine = formatSubKpiLine(r, subKpiSpec)
+                  return subLine ? (
+                    <p className="mt-1 ml-6 text-[9px] leading-snug text-slate-600 tabular-nums" title="Sub-KPI scores (0–100)">
+                      {subLine}
+                    </p>
+                  ) : null
+                })()}
                 {fetchAlternates ? (
                   <div className="mt-2 ml-6 border-l-2 border-slate-200 pl-2 space-y-1">
                     <p className="text-[8px] font-bold uppercase tracking-wider text-slate-400">Top alternates</p>
@@ -1222,6 +1295,16 @@ export default function OverviewRiskColumns({
           </Suspense>
         </div>
 
+        <TopSuppliersList
+          rows={filtered}
+          scoreKey="geopolitical_risk_score"
+          levelKey="geopolitical_risk_level"
+          color={ACCENT.geo}
+          title="Top geopolitical risk"
+          fetchAlternates
+          subKpiSpec={TOP_SUPPLIER_SUBKPI_BY_PILLAR.geopolitical}
+        />
+
         <PortfolioTrendChart metricKey="avg_geo" accent={ACCENT.geo} refreshKey={trendRefreshKey} />
         <PillarInsight pillar="geopolitical">{narrativeGeo(filtered)}</PillarInsight>
         <PillarLink to="/analysis?pillar=geopolitical" />
@@ -1264,6 +1347,16 @@ export default function OverviewRiskColumns({
         </div>
 
         <PoOperationalMonthlyTrendChart refreshKey={trendRefreshKey} />
+
+        <TopSuppliersList
+          rows={filtered}
+          scoreKey="performance_risk_score"
+          levelKey="performance_risk_level"
+          color={ACCENT.op}
+          title="Top operational risk"
+          fetchAlternates
+          subKpiSpec={TOP_SUPPLIER_SUBKPI_BY_PILLAR.operational}
+        />
 
         <PortfolioTrendChart
           metricKey="avg_performance"
@@ -1324,6 +1417,7 @@ export default function OverviewRiskColumns({
           color={ACCENT.fin}
           title="Top financial risk"
           fetchAlternates
+          subKpiSpec={TOP_SUPPLIER_SUBKPI_BY_PILLAR.financial}
         />
 
         <PortfolioTrendChart metricKey="avg_financial" accent={ACCENT.fin} refreshKey={trendRefreshKey} />
@@ -1371,6 +1465,7 @@ export default function OverviewRiskColumns({
           color={ACCENT.dep}
           title="Most dependent suppliers"
           fetchAlternates
+          subKpiSpec={TOP_SUPPLIER_SUBKPI_BY_PILLAR.dependency}
         />
 
         <PortfolioTrendChart metricKey="avg_dependency" accent={ACCENT.dep} refreshKey={trendRefreshKey} />

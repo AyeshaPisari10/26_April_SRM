@@ -25,7 +25,15 @@ from langgraph.graph import END, StateGraph
 
 from analytics import azure_llm, metrics_api, rag_store, srm_store
 from analytics.alternate_engine import heuristic_alternate_confidence_0_100
-from analytics.nl_analytics import route_rules, route_llm, _format_summary
+from analytics.nl_analytics import (
+    _ambiguous_query_summary,
+    apply_supplier_trend_date_params,
+    extract_trend_anchor_date,
+    merge_context_params,
+    route_llm,
+    route_rules,
+    _format_summary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -180,32 +188,34 @@ def classify_node(state: ChatState) -> ChatState:
     if not text:
         return {**state, "route": "error", "error": "message is required"}
 
-    q, params = route_rules(text)
-    if q:
-        return {**state, "route": "structured", "query": q, "params": params, "source": "rules"}
-
     use_llm = state.get("use_llm_fallback", True)
     lower = text.lower()
-    # Do not let the LLM router turn narrative "summarize themes / portfolio …" into top_risk_suppliers etc.
-    skip_llm_router = ("summarize" in lower or "summarise" in lower) and any(
-        w in lower
-        for w in (
-            "theme",
-            "themes",
-            "narrative",
-            "portfolio",
-            "concentration",
-            "obvious",
-            "executive",
-            "qualitative",
-            "overview",
-            "story",
-        )
-    )
-    if use_llm and not skip_llm_router:
-        q, params = route_llm(text)
-        if q:
-            return {**state, "route": "structured", "query": q, "params": params, "source": "llm"}
+
+    q_rule, params_rule = route_rules(text)
+    q_llm, params_llm = None, {}
+    
+    if use_llm:
+        q_llm, params_llm = route_llm(text)
+
+    if q_rule == "ambiguous_query":
+        logger.info("Routing decision: ambiguous_query (rules clarification)")
+        return {
+            **state,
+            "route": "clarify",
+            "summary_text": _ambiguous_query_summary(params_rule),
+            "source": "rules",
+        }
+
+    if q_rule:
+        logger.info(f"Routing decision: {q_rule}, source: rules")
+        p = merge_context_params(q_rule, params_rule, text)
+        return {**state, "route": "structured", "query": q_rule, "params": p, "source": "rules"}
+    if q_llm:
+        logger.info(f"Routing decision: {q_llm}, source: llm")
+        p = merge_context_params(q_llm, params_llm, text)
+        return {**state, "route": "structured", "query": q_llm, "params": p, "source": "llm"}
+
+    logger.warning("No structured route matched for: %s", text[:400])
 
     import re as _re
     meth_patterns = (
@@ -245,12 +255,15 @@ def classify_node(state: ChatState) -> ChatState:
     is_methodology = any(_re.search(pat, lower) for pat in meth_patterns)
 
     if is_methodology:
+        logger.info("Routing decision: methodology (regex)")
         return {**state, "route": "methodology", "source": "methodology"}
 
     # With LLM fallback off, only keyword rules + methodology (above) are allowed — no free-form general chat.
     if not use_llm:
+        logger.info("Routing decision: none (use_llm_fallback off)")
         return {**state, "route": "error", "error": "no_matching_query", "source": "none"}
 
+    logger.info("Routing decision: general_llm")
     return {**state, "route": "general", "source": "llm_general"}
 
 
@@ -265,9 +278,26 @@ def structured_query_node(state: ChatState) -> ChatState:
         return {**state, "error": "No query resolved"}
 
     try:
+        msg = str(state.get("message") or "")
+        if q == "supplier_risk_trend":
+            params = apply_supplier_trend_date_params(q, dict(params), msg)
+        else:
+            d = extract_trend_anchor_date(msg)
+            if d and q in ("snapshot_portfolio_trend", "supplier_snapshot_series", "supplier_trend_movers"):
+                params = dict(params)
+                params["on_date"] = d
         result = metrics_api.run_query(
             q, params, srm_root=srm_root, get_overview=get_overview or (lambda: {}),
         )
+        if isinstance(result, dict) and result.get("note") == "no data" and not result.get("error"):
+            return {**state, "result": result, "summary_text": "No data available for this query."}
+        if isinstance(result, dict) and result.get("error"):
+            logger.info(
+                "Structured query soft error (%s) for %s — falling back to general LLM",
+                result.get("error"),
+                q,
+            )
+            return general_llm_node(state)
         summary = _format_summary(q, result, str(state.get("message") or ""))
         if q == "alternate_count_for_critical":
             nar = azure_llm.assistant_alternate_critical_narrative(
@@ -279,8 +309,8 @@ def structured_query_node(state: ChatState) -> ChatState:
                 summary = f"{nar}\n\n{summary}"
         return {**state, "result": result, "summary_text": summary}
     except Exception as e:
-        logger.exception("Structured query failed: %s", q)
-        return {**state, "error": str(e)}
+        logger.exception("Structured query failed: %s. Falling back to general LLM.", q)
+        return general_llm_node(state)
 
 
 def methodology_node(state: ChatState) -> ChatState:
@@ -333,7 +363,10 @@ def general_llm_node(state: ChatState) -> ChatState:
     context = _build_portfolio_context(get_overview, srm_root)
     system = (
         "You are a supply-chain risk analytics assistant. Answer the user's question using ONLY the portfolio "
-        "and alert context below. Be specific, cite supplier IDs and scores. If the data doesn't contain the answer, say so.\n"
+        "and alert context below. Be specific, cite supplier IDs and scores.\n"
+        "If the answer is not clearly supported by the context, reply exactly: "
+        "\"I cannot determine this from the available data.\" "
+        "Do not guess, extrapolate, or infer patterns not explicitly present.\n"
         "Alert policy: the shipped workflow aligns alert counts with **overall CRITICAL** suppliers. Do not invent "
         "'any severity' totals or AUTO/MANUAL splits; if alert counts are unclear from context, say to use structured "
         "analytics for alert_statistics.\n\n"
@@ -448,7 +481,14 @@ def route_after_classify(state: ChatState) -> str:
     r = state.get("route", "general")
     if r == "error":
         return END
+    if r == "clarify":
+        return "clarify"
     return r
+
+
+def clarify_node(state: ChatState) -> ChatState:
+    """Passthrough: classify_node already set summary_text for clarification turns."""
+    return state
 
 
 def build_chat_graph() -> StateGraph:
@@ -456,6 +496,7 @@ def build_chat_graph() -> StateGraph:
     g = StateGraph(ChatState)
 
     g.add_node("classify", classify_node)
+    g.add_node("clarify", clarify_node)
     g.add_node("structured", structured_query_node)
     g.add_node("methodology", methodology_node)
     g.add_node("general", general_llm_node)
@@ -467,11 +508,13 @@ def build_chat_graph() -> StateGraph:
         route_after_classify,
         {
             "structured": "structured",
+            "clarify": "clarify",
             "methodology": "methodology",
             "general": "general",
             END: END,
         },
     )
+    g.add_edge("clarify", END)
     g.add_edge("structured", END)
     g.add_edge("methodology", END)
     g.add_edge("general", END)
@@ -498,11 +541,19 @@ def run_chat(
 ) -> dict[str, Any]:
     """Run the LangGraph chat orchestrator and return the result dict."""
     graph = get_chat_graph()
+    ov_cache: dict[str, Any] | None = None
+
+    def get_overview_cached() -> dict[str, Any]:
+        nonlocal ov_cache
+        if ov_cache is None:
+            ov_cache = get_overview()
+        return ov_cache
+
     initial: ChatState = {
         "message": message,
         "srm_root": str(srm_root),
         "use_llm_fallback": use_llm_fallback,
-        "get_overview": get_overview,
+        "get_overview": get_overview_cached,
     }
     result = graph.invoke(initial)
     out: dict[str, Any] = {}

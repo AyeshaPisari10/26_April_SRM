@@ -73,6 +73,7 @@ export default function AssistantChatCore({ compact = false }: { compact?: boole
           query?: string
           result?: unknown
           source?: string
+          orchestrator?: string
         }>('/api/chat/analytics', { message: m, use_llm_fallback: true }, { timeout: 120000 })
         if (r.data.error && !r.data.summary_text) {
           const raw = String(r.data.error)
@@ -88,7 +89,11 @@ export default function AssistantChatCore({ compact = false }: { compact?: boole
             fromResult ||
             (r.data.error ? String(r.data.error) : '') ||
             'No response.'
-          setMsgs((x) => [...x, { role: 'assistant', text: body }])
+          const metaBits: string[] = []
+          if (r.data.orchestrator === 'langgraph') metaBits.push('LangGraph')
+          if (r.data.source) metaBits.push(`source: ${r.data.source}`)
+          const meta = metaBits.length ? `\n\n— _${metaBits.join(' · ')}_` : ''
+          setMsgs((x) => [...x, { role: 'assistant', text: body + meta }])
         }
       } catch (e: unknown) {
         const ax = e as { response?: { data?: { error?: string; hint?: string } } }

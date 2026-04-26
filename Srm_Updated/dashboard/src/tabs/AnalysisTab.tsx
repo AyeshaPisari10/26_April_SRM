@@ -14,6 +14,10 @@ import RiskBarChart from '../components/RiskBarChart'
 import KpiPanel from '../components/KpiPanel'
 import MethodologyPanel from '../components/MethodologyPanel'
 import OverallWeightsPanel from '../components/OverallWeightsPanel'
+import {
+  TOP_SUPPLIER_SUBKPI_BY_PILLAR,
+  type TopSupplierSubKpiSpec,
+} from '../components/overview/OverviewRiskColumns'
 
 const SupplierRiskMap = lazy(async () => {
   const m = await import('../components/RiskMap')
@@ -1005,6 +1009,8 @@ const PILLAR_SUB_KPIS: Record<RiskTypeId, SubKpiDef[]> = {
     { key: 'liquidity_risk', label: 'Liquidity', compField: 'fin_components', color: '#2563eb' },
     { key: 'profitability_risk', label: 'Profitability', compField: 'fin_components', color: '#059669' },
     { key: 'volatility_risk', label: 'Volatility', compField: 'fin_components', color: '#d97706' },
+    { key: 'market_trend_risk', label: 'Market trend', compField: 'fin_components', color: '#ea580c' },
+    { key: 'news_sentiment_risk', label: 'News', compField: 'fin_components', color: '#0891b2' },
   ],
   geopolitical: [
     { key: 'weather_severity_risk', label: 'Weather', compField: 'geo_components', color: '#d97706' },
@@ -1017,6 +1023,7 @@ const PILLAR_SUB_KPIS: Record<RiskTypeId, SubKpiDef[]> = {
     { key: 'material_single_source_risk', label: 'Single Src.', compField: 'dep_components', color: '#d97706' },
     { key: 'geographic_concentration_risk', label: 'Geo Conc.', compField: 'dep_components', color: '#2563eb' },
     { key: 'spend_volatility_risk', label: 'Volatility', compField: 'dep_components', color: '#7c3aed' },
+    { key: 'lead_time_risk', label: 'Lead time', compField: 'dep_components', color: '#0d9488' },
   ],
 }
 
@@ -1544,6 +1551,131 @@ function csvCell(v: unknown): string {
   return t
 }
 
+const SUBKPI_SPEC_BY_PAGE: Record<Exclude<RiskTypeId, 'overall'>, TopSupplierSubKpiSpec> = {
+  performance: TOP_SUPPLIER_SUBKPI_BY_PILLAR.operational,
+  financial: TOP_SUPPLIER_SUBKPI_BY_PILLAR.financial,
+  geopolitical: TOP_SUPPLIER_SUBKPI_BY_PILLAR.geopolitical,
+  dependency: TOP_SUPPLIER_SUBKPI_BY_PILLAR.dependency,
+}
+
+type SubKpiCol = { id: string; header: string; comp: keyof SupplierRow; fieldKey: string }
+
+/** Full display names for consolidated table column headers (not the short card labels). */
+const SUBKPI_FIELD_TITLE: Record<string, string> = {
+  delivery_risk: 'Delivery risk',
+  quality_risk: 'Quality risk',
+  fill_rate_risk: 'Fill rate risk',
+  rejection_risk: 'Rejection risk',
+  debt_risk: 'Debt risk',
+  liquidity_risk: 'Liquidity risk',
+  profitability_risk: 'Profitability risk',
+  volatility_risk: 'Volatility risk',
+  market_trend_risk: 'Market trend risk',
+  news_sentiment_risk: 'News sentiment risk',
+  weather_severity_risk: 'Weather severity risk',
+  earthquake_risk: 'Earthquake risk',
+  disaster_alert_risk: 'Disaster alert risk',
+  spend_concentration_risk: 'Spend concentration risk',
+  material_single_source_risk: 'Single-source material risk',
+  geographic_concentration_risk: 'Geographic concentration risk',
+  spend_volatility_risk: 'Spend volatility risk',
+  lead_time_risk: 'Lead time risk',
+}
+
+const SUBKPI_PILLAR_TITLE: Record<string, string> = {
+  O: 'Operational',
+  F: 'Financial',
+  G: 'Geopolitical',
+  D: 'Dependency',
+}
+
+function subKpiFullHeader(letter: string, fieldKey: string, usePillarPrefix: boolean): string {
+  const metric = SUBKPI_FIELD_TITLE[fieldKey] ?? fieldKey.replace(/_/g, ' ')
+  if (!usePillarPrefix) return metric
+  const pillar = SUBKPI_PILLAR_TITLE[letter] ?? letter
+  return `${pillar} — ${metric}`
+}
+
+function buildSubKpiColumns(riskType: RiskTypeId): SubKpiCol[] {
+  const out: SubKpiCol[] = []
+  const pushSpec = (letter: string, spec: TopSupplierSubKpiSpec, usePillarPrefix: boolean) => {
+    for (const { key } of spec.keys) {
+      out.push({
+        id: `${letter}_${key}`,
+        header: subKpiFullHeader(letter, key, usePillarPrefix),
+        comp: spec.comp,
+        fieldKey: key,
+      })
+    }
+  }
+  if (riskType === 'overall') {
+    pushSpec('O', TOP_SUPPLIER_SUBKPI_BY_PILLAR.operational, true)
+    pushSpec('F', TOP_SUPPLIER_SUBKPI_BY_PILLAR.financial, true)
+    pushSpec('G', TOP_SUPPLIER_SUBKPI_BY_PILLAR.geopolitical, true)
+    pushSpec('D', TOP_SUPPLIER_SUBKPI_BY_PILLAR.dependency, true)
+    return out
+  }
+  const spec = SUBKPI_SPEC_BY_PAGE[riskType]
+  const letter = riskType === 'performance' ? 'O' : riskType === 'financial' ? 'F' : riskType === 'geopolitical' ? 'G' : 'D'
+  pushSpec(letter, spec, false)
+  return out
+}
+
+function subKpiScalar(row: SupplierRow, col: SubKpiCol): number | null {
+  const comp = row[col.comp] as Record<string, unknown> | undefined
+  if (!comp || typeof comp !== 'object') return null
+  const v = comp[col.fieldKey]
+  if (v == null || typeof v !== 'number' || Number.isNaN(v)) return null
+  return v
+}
+
+function subKpiCsvHeaders(riskType: RiskTypeId): string[] {
+  const h: string[] = []
+  const add = (pfx: string, spec: TopSupplierSubKpiSpec) => {
+    for (const { key } of spec.keys) h.push(`${pfx}_${key}`)
+  }
+  if (riskType === 'overall') {
+    add('op', TOP_SUPPLIER_SUBKPI_BY_PILLAR.operational)
+    add('fin', TOP_SUPPLIER_SUBKPI_BY_PILLAR.financial)
+    add('geo', TOP_SUPPLIER_SUBKPI_BY_PILLAR.geopolitical)
+    add('dep', TOP_SUPPLIER_SUBKPI_BY_PILLAR.dependency)
+    return h
+  }
+  const pfx =
+    riskType === 'performance'
+      ? 'op'
+      : riskType === 'financial'
+        ? 'fin'
+        : riskType === 'geopolitical'
+          ? 'geo'
+          : 'dep'
+  add(pfx, SUBKPI_SPEC_BY_PAGE[riskType])
+  return h
+}
+
+function subKpiCsvValues(r: SupplierRow, riskType: RiskTypeId): string[] {
+  const scoreBlank = (v: unknown) =>
+    v != null && typeof v === 'number' && !Number.isNaN(v) ? Number(v).toFixed(1) : ''
+  const add = (spec: TopSupplierSubKpiSpec) => {
+    const comp = r[spec.comp] as Record<string, unknown> | undefined
+    const parts: string[] = []
+    for (const { key } of spec.keys) {
+      const v = comp && typeof comp === 'object' ? comp[key] : undefined
+      parts.push(scoreBlank(v))
+    }
+    return parts
+  }
+  if (riskType === 'overall') {
+    return [
+      ...add(TOP_SUPPLIER_SUBKPI_BY_PILLAR.operational),
+      ...add(TOP_SUPPLIER_SUBKPI_BY_PILLAR.financial),
+      ...add(TOP_SUPPLIER_SUBKPI_BY_PILLAR.geopolitical),
+      ...add(TOP_SUPPLIER_SUBKPI_BY_PILLAR.dependency),
+    ]
+  }
+  return add(SUBKPI_SPEC_BY_PAGE[riskType])
+}
+
 function SupplierRiskTable({
   rows,
   riskType,
@@ -1560,6 +1692,23 @@ function SupplierRiskTable({
   onClearLevel?: () => void
 }) {
   const sortKey = SORT_SCORE_FIELD[riskType]
+  const allSubKpiCols = useMemo(() => buildSubKpiColumns(riskType), [riskType])
+  const [subKpiVisible, setSubKpiVisible] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    setSubKpiVisible((prev) => {
+      const next: Record<string, boolean> = {}
+      for (const c of allSubKpiCols) {
+        next[c.id] = prev[c.id] !== false
+      }
+      return next
+    })
+  }, [allSubKpiCols])
+
+  const visibleSubKpiCols = useMemo(
+    () => allSubKpiCols.filter((c) => subKpiVisible[c.id] !== false),
+    [allSubKpiCols, subKpiVisible],
+  )
 
   const sorted = useMemo(() => {
     return [...rows].sort((a, b) => {
@@ -1584,6 +1733,7 @@ function SupplierRiskTable({
       'material_classes',
       'material_subclasses',
       ...cols.flatMap((c) => [`${c.header}_score`, `${c.header}_level`]),
+      ...subKpiCsvHeaders(riskType),
       'material_codes',
     ]
     const lines = [headers.join(',')]
@@ -1599,6 +1749,7 @@ function SupplierRiskTable({
           const lv = r[c.levelKey]
           return [score(typeof v === 'number' ? v : null), typeof lv === 'string' ? lv : '']
         }),
+        ...subKpiCsvValues(r, riskType),
         (r.material_codes ?? []).join('; '),
       ].map(csvCell)
       lines.push(cells.join(','))
@@ -1634,15 +1785,29 @@ function SupplierRiskTable({
           Download CSV
         </button>
       </div>
-      <p className="text-xs text-gray-500 mb-3">
+      <p className="text-xs text-gray-500 mb-2">
         <strong className="text-gray-700">{sorted.length}</strong> row(s) shown
         {levelFilter ? ` · ${riskLabel} level = ${levelFilter}` : ` · all levels`}
         {filterTotalCount != null ? ` · ${filterTotalCount} supplier(s) match page filters` : null}. Sorted by{' '}
-        <strong className="text-gray-700">{riskLabel}</strong> score (highest first). Click a distribution bar to focus one
-        level; × clears the level filter.
+        <strong className="text-gray-700">{riskLabel}</strong> score (highest first). Each sub-KPI is its own column
+        (0–100). Click a distribution bar to focus one level; × clears the level filter.
       </p>
+      <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-gray-100 bg-gray-50/80 px-3 py-2">
+        <span className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Sub-KPI columns</span>
+        {allSubKpiCols.map((c) => (
+          <label key={c.id} className="inline-flex items-center gap-1 text-[10px] text-gray-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={subKpiVisible[c.id] !== false}
+              onChange={(e) => setSubKpiVisible((prev) => ({ ...prev, [c.id]: e.target.checked }))}
+              className="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+            />
+            <span title={c.id}>{c.header}</span>
+          </label>
+        ))}
+      </div>
       <div className="max-h-[min(70vh,560px)] overflow-auto rounded-lg border border-gray-100">
-        <PillarTable rows={sorted} riskType={riskType} score={score} />
+        <PillarTable rows={sorted} riskType={riskType} score={score} subKpiCols={visibleSubKpiCols} />
       </div>
     </div>
   )
@@ -1680,15 +1845,17 @@ function PillarTable({
   rows,
   riskType,
   score,
+  subKpiCols,
 }: {
   rows: SupplierRow[]
   riskType: RiskTypeId
   score: (n: number | null | undefined) => string
+  subKpiCols: SubKpiCol[]
 }) {
   const cols = PILLAR_COLS[riskType]
-  const colSpan = 5 + cols.length * 2 + 1
+  const colSpan = 5 + cols.length * 2 + subKpiCols.length + 1
   return (
-    <table className="w-full min-w-[720px] text-left text-xs">
+    <table className="w-full min-w-[960px] text-left text-xs">
       <thead className="sticky top-0 z-20 bg-gray-50 text-[10px] font-bold uppercase tracking-wider text-gray-500 shadow-sm">
         <tr>
           <th className="px-3 py-2 sticky left-0 bg-gray-50 z-30 border-r border-gray-100">Supplier</th>
@@ -1699,6 +1866,15 @@ function PillarTable({
           {cols.map((c, i) => (
             <th key={c.scoreKey} colSpan={2} className={`px-3 py-2 ${i === 0 ? 'bg-blue-50/90 ring-1 ring-blue-200/80' : ''}`}>
               {c.header}
+            </th>
+          ))}
+          {subKpiCols.map((sk) => (
+            <th
+              key={sk.id}
+              className="px-2 py-2 min-w-[7.5rem] max-w-[10rem] whitespace-normal leading-tight bg-gray-50/90 border-l border-gray-100"
+              title={`${sk.header} (0–100)`}
+            >
+              {sk.header}
             </th>
           ))}
           <th className="px-3 py-2 min-w-[180px]">Material codes</th>
@@ -1737,6 +1913,18 @@ function PillarTable({
                   {typeof lv === 'string' && lv ? (
                     <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${levelTone(lv)}`}>{lv}</span>
                   ) : null}
+                </td>
+              )
+            })}
+            {subKpiCols.map((sk) => {
+              const n = subKpiScalar(r, sk)
+              return (
+                <td
+                  key={sk.id}
+                  className="px-2 py-2 text-[10px] tabular-nums text-gray-800 text-right border-l border-gray-100 bg-gray-50/30"
+                  title={`${sk.id} (0–100)`}
+                >
+                  {n != null ? n.toFixed(1) : '\u2014'}
                 </td>
               )
             })}

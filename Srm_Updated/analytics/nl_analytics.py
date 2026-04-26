@@ -20,13 +20,156 @@ from analytics import azure_llm, metrics_api
 
 logger = logging.getLogger(__name__)
 
+# Default list size for top supplier-style queries (routing + UX consistency).
+DEFAULT_TOP_SUPPLIER_LIMIT = 10
+
 
 def _norm(s: str) -> str:
     t = (s or "").replace("-", " ")
     t = re.sub(r"\s+", " ", t.lower().strip())
     t = re.sub(r"\brsk\b", "risk", t)
     t = t.replace("spplier", "supplier")
+    t = re.sub(r"\bvendors?\b", "supplier", t)
+    # Phrase-safe NL synonyms for routing (word-boundary where it matters)
+    t = re.sub(r"\bscores?\b", "risk", t)
+    t = re.sub(r"\bratings?\b", "risk", t)
+    t = re.sub(r"\bhighest\s+rated\b", "highest risk", t)
+    t = re.sub(r"\bmost\s+risky\b", "highest risk", t)
+    t = re.sub(r"\bleast\s+risky\b", "lowest risk", t)
+    t = re.sub(r"\bleast\s+risk\b", "lowest risk", t)
+    t = re.sub(r"\b(worst|bad|problematic)\b", "high risk", t)
+    t = re.sub(r"\bhigh risk\s+risk\b", "high risk", t)
+    t = re.sub(r"\bissues?\b", "risk", t)
+    t = re.sub(r"\brisky\b", "high risk", t)
+    t = re.sub(r"\bbest\s+suppliers?\b", "lowest risk suppliers", t)
+    t = re.sub(r"\bbest\b(?=\s+(country|countries)\b)", "lowest risk", t)
+    t = re.sub(r"\btop\s+risk\b", "highest risk", t)
+    # Do not map "top supplier(s)" → "highest risk supplier" — breaks ambiguity handling for plain "top suppliers".
+    t = re.sub(r"\btop\s+country\b", "highest risk country", t)
+    t = re.sub(r"\bhigh risk\s+(country|supplier)\s+for\s+risk\b", r"high risk \1", t)
     return t
+
+
+def _ambiguous_query_summary(params: dict[str, Any]) -> str:
+    topic = str((params or {}).get("topic") or "")
+    if topic == "top_suppliers":
+        return (
+            "That could mean different things. Do you want **highest-risk** suppliers (worst scores first), "
+            "or **lowest-risk** suppliers? Say which, and optionally a country or count "
+            '(e.g. "top 5 highest-risk in China").'
+        )
+    return (
+        "I need a bit more detail to run the right analysis. Rephrase with a specific metric, scope, or supplier IDs."
+    )
+
+
+def _extract_country_filter(m: str) -> str | None:
+    """Map common region phrases to overview country codes (uppercase)."""
+    if "usa" in m or "united states" in m or "u.s." in m or re.search(r"\bu\.s\b", m):
+        return "USA"
+    if "china" in m and "taiwan" not in m:
+        return "CHINA"
+    if "vietnam" in m:
+        return "VIETNAM"
+    if "india" in m:
+        return "INDIA"
+    if "japan" in m:
+        return "JAPAN"
+    if "korea" in m and "south" not in m:
+        return "KOREA"
+    if "south korea" in m:
+        return "KOREA"
+    if "taiwan" in m:
+        return "TAIWAN"
+    if "indonesia" in m:
+        return "INDONESIA"
+    if "thailand" in m:
+        return "THAILAND"
+    if "brazil" in m:
+        return "BRAZIL"
+    if "sweden" in m:
+        return "SWEDEN"
+    if "uk" in m or "britain" in m or "united kingdom" in m:
+        return "UK"
+    return None
+
+
+def _extract_multi_countries(m: str) -> list[str]:
+    """Order-preserving list of overview country codes mentioned in normalized text."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for mo in re.finditer(
+        r"\b(usa|united states|u\.s\.|china|india|vietnam|japan|korea|south korea|taiwan|indonesia|thailand|brazil|uk|britain|united kingdom|sweden)\b",
+        m,
+    ):
+        raw = mo.group(1)
+        c: str | None = None
+        if raw in ("usa", "united states", "u.s."):
+            c = "USA"
+        elif raw == "china":
+            c = "CHINA"
+        elif raw == "india":
+            c = "INDIA"
+        elif raw == "vietnam":
+            c = "VIETNAM"
+        elif raw == "japan":
+            c = "JAPAN"
+        elif raw in ("korea", "south korea"):
+            c = "KOREA"
+        elif raw == "taiwan":
+            c = "TAIWAN"
+        elif raw == "indonesia":
+            c = "INDONESIA"
+        elif raw == "thailand":
+            c = "THAILAND"
+        elif raw == "brazil":
+            c = "BRAZIL"
+        elif raw in ("uk", "britain", "united kingdom"):
+            c = "UK"
+        elif raw == "sweden":
+            c = "SWEDEN"
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+_LLM_QUERY_ALIASES: dict[str, str] = {
+    "top_suppliers": "top_risk_suppliers",
+    "riskiest_suppliers": "top_risk_suppliers",
+    "supplier_top_risk": "top_risk_suppliers",
+}
+
+
+def merge_context_params(query: str | None, params: dict[str, Any], message: str) -> dict[str, Any]:
+    """Attach country filter when query supports it and message names a region."""
+    if query == "ambiguous_query":
+        return dict(params or {})
+    if not query or not isinstance(params, dict):
+        return dict(params or {})
+    out = dict(params)
+    m = _norm(message)
+    if query in ("country_facts", "country_risk_summary") and not str(out.get("region") or "").strip() and "asia" in m:
+        out["region"] = "asia"
+    if query == "country_risk_summary" and not out.get("focus_countries"):
+        multi = _extract_multi_countries(m)
+        if len(multi) >= 2 and ("vs" in m or "versus" in m or "compare" in m or " and " in m):
+            out["focus_countries"] = multi
+    if query == "top_risk_suppliers":
+        if not str(out.get("region") or "").strip() and "asia" in m:
+            out["region"] = "asia"
+        if not str(out.get("country") or "").strip():
+            c = _extract_country_filter(m)
+            if c:
+                out["country"] = c
+        if not out.get("countries") and len(_extract_multi_countries(m)) >= 2:
+            out["countries"] = _extract_multi_countries(m)
+    if query == "critical_supplier_list":
+        if not str(out.get("country") or "").strip():
+            c2 = _extract_country_filter(m)
+            if c2:
+                out["country"] = c2
+    return out
 
 
 def extract_trend_anchor_date(text: str, default_year: int = 2026) -> str | None:
@@ -71,9 +214,104 @@ def extract_trend_anchor_date(text: str, default_year: int = 2026) -> str | None
     return None
 
 
+def extract_trend_date_range(text: str, default_year: int = 2026) -> tuple[str, str] | None:
+    """Return (start_iso, end_iso) when the user names a span (two ISO dates, or 'apr 20 to apr 26', 'between X and Y')."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    isos = sorted(set(re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", raw)))
+    if len(isos) >= 2:
+        return isos[0], isos[-1]
+    low = _norm(raw)
+    between_m = re.search(r"\bbetween\s+(.+?)\s+and\s+(.+)$", low)
+    if between_m:
+        d1 = extract_trend_anchor_date(between_m.group(1).strip(), default_year=default_year)
+        d2 = extract_trend_anchor_date(between_m.group(2).strip(), default_year=default_year)
+        if d1 and d2:
+            return (min(d1, d2), max(d1, d2))
+    for sep in (" to ", " through ", " – ", " — "):
+        if sep in low:
+            a, b = low.split(sep, 1)
+            d1 = extract_trend_anchor_date(a.strip(), default_year=default_year)
+            d2 = extract_trend_anchor_date(b.strip(), default_year=default_year)
+            if d1 and d2 and d1 != d2:
+                return (min(d1, d2), max(d1, d2))
+    return None
+
+
+def _supplier_risk_trend_route_params(message: str, m: str, supplier_id: str) -> dict[str, Any]:
+    sid = str(supplier_id).strip().upper()
+    params: dict[str, Any] = {"supplier_id": sid, "limit_points": 30, "mode": "full"}
+    dr = extract_trend_date_range(message)
+    if dr:
+        params["mode"] = "range"
+        params["on_date_start"], params["on_date_end"] = dr[0], dr[1]
+    elif extract_trend_anchor_date(message):
+        params["mode"] = "day"
+    return params
+
+
+def apply_supplier_trend_date_params(query: str, params: dict[str, Any], message: str) -> dict[str, Any]:
+    """Normalize supplier_risk_trend date/mode from free text (shared by run_nl_analytics + LangGraph)."""
+    if query != "supplier_risk_trend":
+        return dict(params)
+    out = dict(params)
+    dr = extract_trend_date_range(message)
+    if dr:
+        out["mode"] = "range"
+        out["on_date_start"], out["on_date_end"] = dr[0], dr[1]
+        out.pop("on_date", None)
+        return out
+    d = extract_trend_anchor_date(message)
+    if d:
+        out["on_date"] = d
+        out["mode"] = "day"
+        return out
+    if str(out.get("mode") or "").strip().lower() not in ("range", "day"):
+        out["mode"] = "full"
+    return out
+
+
 def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
     m = _norm(message)
+    if len(m.split()) <= 2 and m in ("supplier", "suppliers", "vendor", "vendors", "alert", "alerts", "risk", "show data"):
+        return None, {}
+
+    if ("summarize" in m or "summarise" in m) and ("supplier" in m or "suppliers" in m):
+        return None, {}
+
     _country_q = ("country" in m) or ("countr" in m)
+
+    # Metric definitions / methodology (before rankings so "how is X calculated" doesn't fall through).
+    if "how many" not in m and any(
+        x in m
+        for x in (
+            "how is",
+            "how are",
+            "how do",
+            "calculate",
+            "calculated",
+            "formula",
+            "what is",
+            "what are",
+            "explain",
+            "methodology",
+            "derived",
+        )
+    ):
+        if "financial" in m and "risk" in m:
+            return "metric_explanation", {"metric": "financial"}
+        if ("operational" in m or "performance" in m) and "risk" in m:
+            return "metric_explanation", {"metric": "operational"}
+        if "geopolitical" in m and "risk" in m:
+            return "metric_explanation", {"metric": "geopolitical"}
+        if "dependency" in m and "risk" in m:
+            return "metric_explanation", {"metric": "dependency"}
+
+    sid_trend_m = re.search(r"\b([Vv]\d{3,})\b", message)
+    if sid_trend_m and "trend" in m:
+        return "supplier_risk_trend", _supplier_risk_trend_route_params(message, m, sid_trend_m.group(1))
+
     if _country_q and "highest" in m and "lowest" in m and ("risk" in m or "overall" in m):
         return "country_facts", {"fact": "avg_overall_extremes"}
     if (
@@ -85,12 +323,55 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
         and "suppliers" not in m
     ):
         return "country_facts", {"fact": "avg_overall_max"}
-
-    # Which suppliers have critical alerts → list names (before generic alert count)
-    if re.search(r"\balerts?\b", m) and "critical" in m and any(
-        p in m for p in ("which supplier", "which suppliers", "who ", "names", "name ")
+    if (
+        _country_q
+        and ("lowest" in m or "least" in m)
+        and "highest" not in m
+        and ("risk" in m or "overall" in m)
+        and "supplier" not in m
+        and "suppliers" not in m
     ):
-        return "critical_supplier_list", {"pillar": "overall", "level": "CRITICAL"}
+        return "country_facts", {"fact": "avg_overall_min"}
+    # After _norm, phrases like "worst country" become "high risk country" (not "highest").
+    if (
+        _country_q
+        and "high risk" in m
+        and "supplier" not in m
+        and "suppliers" not in m
+        and "highest" not in m
+        and "lowest" not in m
+        and "least" not in m
+    ):
+        return "country_facts", {"fact": "avg_overall_max"}
+
+    # Portfolio-wide improving / worsening (before "how many suppliers" → portfolio_summary).
+    # Require plural / count / portfolio scope — avoid stealing single-supplier V### trend questions.
+    _mov = "improving" in m or "worsening" in m or "getting better" in m or "getting worse" in m
+    if _mov and not re.search(r"\b[Vv]\d{3,}\b", message):
+        if (
+            "suppliers" in m
+            or "how many" in m
+            or "portfolio" in m
+            or re.search(r"\bwhich suppliers\b", m)
+            or ("trend" in m and "supplier" in m)
+        ):
+            direction = "improving" if ("improving" in m or "getting better" in m) else "worsening"
+            mover_params: dict[str, Any] = {"direction": direction, "limit": 15, "mode": "full"}
+            if any(
+                x in m
+                for x in (
+                    "last two",
+                    "last 2",
+                    "latest two",
+                    "previous snapshot",
+                    "recent snapshot",
+                    "recent batch",
+                    "last batch",
+                    "last snapshot",
+                )
+            ):
+                mover_params["mode"] = "recent"
+            return "supplier_trend_movers", mover_params
 
     # AUTO alert counts + critical alternate pool (before generic alert phrases)
     if "how many" in m and "alert" in m and any(
@@ -98,31 +379,13 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
     ):
         return "combined_auto_alerts_and_critical_alternates", {}
 
-    # Workflow alerts: default to overall CRITICAL supplier count (dashboard-aligned). Broad match so "alerts" alone
-    # does not fall through to the general LLM.
+    # Workflow alerts (SQLite) — keep separate from critical-supplier level/list intents.
     if re.search(r"\balerts?\b", m) and not ("disaster" in m and "alert" in m):
-        short = len(m.split()) <= 5
-        asks = any(
-            w in m
-            for w in (
-                "how many",
-                "count",
-                "number",
-                "open",
-                "what",
-                "show",
-                "tell",
-                "list",
-                "status",
-                "about",
-                "workflow",
-                "critical",
-                "rule",
-                "auto",
-            )
-        )
-        if asks or short:
-            return "alert_statistics", {}
+        if "how many" in m or re.search(r"\bnumber of\b", m) or re.search(r"\bcount\b", m):
+            return "alert_statistics", {"count_only": True}
+        if any(x in m for x in ("which", "who", "list", "names", "show me")):
+            return "alert_statistics", {"list_suppliers": True}
+        return "alert_statistics", {}
 
     if any(p in m for p in ("store health", "sqlite", "database path", "rag chunk")):
         return "store_health", {}
@@ -147,6 +410,9 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
         m,
     ):
         return "dependency_risk_breakdown", {}
+
+    if ("financial" in m and ("operational" in m or "performance" in m) and (" vs " in m or "compare" in m or "versus" in m)):
+        return "pillar_level_distribution", {"compare_financial_operational": True}
 
     # Pillar level distribution (must be before portfolio_summary to avoid "how many" collision)
     if ("each pillar" in m or "for each" in m or "per pillar" in m or "all pillar" in m) and any(p in m for p in ("low", "medium", "high", "critical", "how many", "distribution")):
@@ -210,7 +476,10 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
             "current portfolio",
             "current risk",
         )
-    ) or bool(re.search(r"\bhow many suppliers\b", m)):
+    ) or (
+        bool(re.search(r"\bhow many suppliers\b", m))
+        and not any(x in m for x in ("improving", "worsening", "getting better", "getting worse", "mover", "delta"))
+    ):
         return "portfolio_summary", {}
 
     # Geopolitical sub-scores (GDACS / weather / USGS / news)
@@ -222,14 +491,14 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
             "component_key": "disaster_alert_risk",
             "limit": 15,
         }
-    if "earthquake" in m and any(p in m for p in ("supplier", "which", "highest", "worst", "geo", "geopolitical")):
+    if "earthquake" in m and any(p in m for p in ("supplier", "which", "highest", "high risk", "geo", "geopolitical")):
         return "supplier_subscore_ranking", {
             "component_group": "geo_components",
             "component_key": "earthquake_risk",
             "limit": 15,
         }
     if ("weather" in m or "weather severity" in m) and any(
-        p in m for p in ("supplier", "which", "highest", "worst", "geo", "geopolitical")
+        p in m for p in ("supplier", "which", "highest", "high risk", "geo", "geopolitical")
     ):
         return "supplier_subscore_ranking", {
             "component_group": "geo_components",
@@ -237,7 +506,7 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
             "limit": 15,
         }
     if ("news sentiment" in m or re.search(r"\bwar\b", m)) and any(
-        p in m for p in ("supplier", "which", "worst", "geo", "geopolitical")
+        p in m for p in ("supplier", "which", "high risk", "geo", "geopolitical")
     ):
         return "supplier_subscore_ranking", {
             "component_group": "geo_components",
@@ -309,37 +578,158 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
             return "dependency"
         return "overall"
 
-    def _parse_limit(txt: str, default: int = 10) -> int:
-        lm = re.search(r"\b(\d{1,2})\b", txt)
-        if lm and int(lm.group(1)) <= 50:
-            return int(lm.group(1))
+    def _parse_limit(txt: str, default: int = DEFAULT_TOP_SUPPLIER_LIMIT) -> int:
+        lm = re.search(r"\b(\d{1,4})\b", txt)
+        if lm:
+            try:
+                return max(1, min(int(lm.group(1)), 50))
+            except Exception:
+                pass
         for word, val in _WORD_NUMS.items():
             if word in txt:
-                return val
-        return default
+                return max(1, min(val, 50))
+        return max(1, min(default, 50))
 
     # "Summarize … riskiest …" is narrative (general LLM), not a request for the ranked top-risk table.
     if "summarize" not in m and "summarise" not in m:
         country_only = _country_q and "supplier" not in m and "suppliers" not in m
-        if not country_only and any(
-            p in m for p in ("top risk", "highest risk", "riskiest", "highest overall", "worst overall", "top ten")
+        _top_supplier_phrase = bool(
+            re.search(r"\btop\s+(?:\d+|ten|five|fifteen|twenty)?\s*suppliers?\b", m)
+            or re.search(r"\btop\s+suppliers?\b", m)
+        )
+        _has_supplier_risk_intent = (
+            "riskiest" in m
+            or "high risk" in m
+            or bool(re.search(r"\bhighest\s+risk\b", m))
+            or bool(re.search(r"\bhighest\s+overall\b", m))
+            or "lowest" in m
+            or "best" in m
+            or bool(re.search(r"\brisk\s+(suppliers?|vendors?)\b", m))
+            or bool(re.search(r"\bsuppliers?\s+with\s+risk\b", m))
+            or bool(re.search(r"\bsupplier\s+risk\b", m))
+            or bool(re.search(r"\bsuppliers?\s+risk\b", m))
+        )
+        _mc_multi = _extract_multi_countries(m)
+        if (
+            len(_mc_multi) >= 2
+            and ("supplier" in m or "suppliers" in m)
+            and not country_only
+            and (
+                _top_supplier_phrase
+                or "riskiest" in m
+                or "high risk" in m
+                or bool(re.search(r"\bhighest\s+risk\b", m))
+                or bool(re.search(r"\bhighest\s+overall\b", m))
+            )
         ):
-            return "top_risk_suppliers", {"pillar": _detect_pillar(m), "limit": _parse_limit(m)}
+            return "top_risk_suppliers", {"countries": _mc_multi, "limit": _parse_limit(m), "order": "desc"}
+        if _top_supplier_phrase and not _has_supplier_risk_intent:
+            return "ambiguous_query", {"topic": "top_suppliers", "message": "top suppliers"}
+        if not country_only and any(
+            p in m for p in ("top risk", "highest risk", "riskiest", "highest overall", "high risk overall", "top ten")
+        ):
+            params = {"pillar": _detect_pillar(m), "limit": _parse_limit(m), "order": "desc"}
+            c = _extract_country_filter(m)
+            if c:
+                params["country"] = c
+            return "top_risk_suppliers", params
 
         if not country_only and any(
             p in m
             for p in (
                 "highest financial",
-                "worst financial",
+                "high risk financial",
                 "highest dependency",
-                "worst dependency",
+                "high risk dependency",
                 "highest operational",
-                "worst operational",
+                "high risk operational",
                 "highest geopolitical",
-                "worst geopolitical",
+                "high risk geopolitical",
             )
         ):
-            return "top_risk_suppliers", {"pillar": _detect_pillar(m), "limit": _parse_limit(m)}
+            return "top_risk_suppliers", {"pillar": _detect_pillar(m), "limit": _parse_limit(m), "order": "desc"}
+
+    ids_cmp = [mo.group(1).upper() for mo in re.finditer(r"\b([Vv]\d{3,})\b", message)]
+    if len(ids_cmp) >= 2 and ("compare" in m or " vs " in m or "versus" in m):
+        return "supplier_comparison", {"supplier_ids": ids_cmp[:20]}
+
+    if (" vs " in m or "compare" in m or "versus" in m):
+        multi = _extract_multi_countries(m)
+        if len(multi) >= 2:
+            return "country_risk_summary", {"focus_countries": multi, "comparison": True}
+        if _country_q:
+            return "country_risk_summary", {"comparison": True}
+
+    # Lowest / least / best risk suppliers — MUST run before the generic `risk suppliers` high-rank pattern.
+    _wants_low_risk_supplier_ranking = bool(
+        re.search(r"\bsuppliers?\b", m)
+        and (
+            "lowest risk" in m
+            or "low risk" in m
+            or (any(x in m for x in ("lowest", "least")) and "risk" in m)
+            or ("best" in m and "risk" in m)
+        )
+    )
+    if _wants_low_risk_supplier_ranking:
+        params_lr: dict[str, Any] = {"pillar": _detect_pillar(m), "limit": _parse_limit(m), "order": "asc"}
+        c_lr = _extract_country_filter(m)
+        if c_lr:
+            params_lr["country"] = c_lr
+        return "top_risk_suppliers", params_lr
+
+    # Risk tied to suppliers — avoid "risk management", "risk department", etc. (\brisk\b alone is too broad).
+    _supplier_risk_list_intent = (
+        "riskiest" in m
+        or "high risk" in m
+        or bool(re.search(r"\brisk\s+(suppliers?|vendors?)\b", m))
+        or bool(re.search(r"\bsuppliers?\s+with\s+risk\b", m))
+        or bool(re.search(r"\bsupplier\s+risk\b", m))
+        or bool(re.search(r"\bsuppliers?\s+risk\b", m))
+    )
+    if (
+        "supplier" in m
+        and _supplier_risk_list_intent
+        and "summarize" not in m
+        and "summarise" not in m
+        and not re.search(r"\b[Vv]\d{3,}\b", message)
+        and "trend" not in m
+        and "snapshot" not in m
+        and "history" not in m
+        and "by country" not in m
+        and "per country" not in m
+        and "average" not in m
+        and "avg" not in m
+        and "calculate" not in m
+    ):
+        return "top_risk_suppliers", {"pillar": _detect_pillar(m), "limit": _parse_limit(m), "order": "desc"}
+
+    if "supplier" in m and any(x in m for x in ("no risk", "no issues")):
+        return "top_risk_suppliers", {"pillar": _detect_pillar(m), "limit": _parse_limit(m), "order": "asc"}
+
+    if "supplier" in m and any(x in m for x in ("lowest risk", "least", "best")):
+        params = {"pillar": _detect_pillar(m), "limit": _parse_limit(m), "order": "asc"}
+        c = _extract_country_filter(m)
+        if c:
+            params["country"] = c
+        return "top_risk_suppliers", params
+
+    if "dependency" in m and ("lowest" in m or "least" in m) and "supplier" in m:
+        params = {"pillar": "dependency", "order": "asc", "limit": _parse_limit(m)}
+        c = _extract_country_filter(m)
+        if c:
+            params["country"] = c
+        return "top_risk_suppliers", params
+
+    if "supplier" in m and (
+        "high risk" in m
+        or bool(re.search(r"\bhighest\s+risk\b", m))
+        or bool(re.search(r"\bhighest\s+overall\b", m))
+    ):
+        params = {"pillar": _detect_pillar(m), "limit": _parse_limit(m), "order": "desc"}
+        c = _extract_country_filter(m)
+        if c:
+            params["country"] = c
+        return "top_risk_suppliers", params
 
     if _country_q and any(
         x in m
@@ -581,8 +971,8 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
             "limit": 15,
         }
 
-    # Operational worst
-    if any(p in m for p in ("worst operational", "worst performance", "operational performance")) and "supplier" in m:
+    # Operational highest-risk suppliers (post-_norm: "worst operational" → "high risk operational")
+    if any(p in m for p in ("high risk operational", "high risk performance", "operational performance")) and "supplier" in m:
         return "top_risk_suppliers", {"pillar": "operational", "limit": 5}
 
     # Per-supplier snapshot / risk trend (must run BEFORE global improving/worsening list, or "V001 … worsening or improving?"
@@ -602,13 +992,8 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
                 "risk trend",
             )
         ):
-            return "supplier_risk_trend", {"supplier_id": sid_m.group(1).upper(), "limit_points": 30}
+            return "supplier_risk_trend", _supplier_risk_trend_route_params(message, m, sid_m.group(1))
         return "supplier_snapshot_series", {"supplier_id": sid_m.group(1).upper(), "limit": 200}
-
-    # Improving / worsening trend queries — compare latest two snapshots per supplier (portfolio-wide movers)
-    if ("improving" in m or "worsening" in m or "getting better" in m or "getting worse" in m) and any(p in m for p in ("supplier", "trend", "risk")):
-        direction = "improving" if ("improving" in m or "getting better" in m) else "worsening"
-        return "supplier_trend_movers", {"direction": direction, "limit": 15}
 
     if "daily rollup" in m or "daily trend" in m or "snapshot daily" in m:
         lim = 365
@@ -617,7 +1002,12 @@ def route_rules(message: str) -> tuple[str | None, dict[str, Any]]:
             lim = min(int(mo.group(1)), 2000)
         return "snapshot_daily_trend", {"limit_days": lim}
 
-    if ("portfolio" in m and ("trend" in m or "snapshot" in m)) or ("risk trend" in m and "supplier" not in m) or ("trend over" in m):
+    _v_in_msg = bool(re.search(r"\b[Vv]\d{3,}\b", message))
+    if (
+        ("portfolio" in m and ("trend" in m or "snapshot" in m))
+        or (("risk trend" in m or "trend over" in m) and not _v_in_msg)
+        or (re.search(r"\btrend\b", m) and "snapshot" in m and not _v_in_msg)
+    ):
         lim = 90
         mo = re.search(r"\b(\d{1,3})\s*(day|point|snapshot)", m)
         if mo:
@@ -641,38 +1031,51 @@ def route_llm(message: str) -> tuple[str | None, dict[str, Any]]:
         "Invalid examples to NEVER emit: financial_risk, finance_risk, geopolitical_risk, geo_political_risk, operational_risk. "
     )
     system = (
-        "Map the user message to one analytics query. Allowed query names exactly: "
-        f"{allowed}. "
+        "Map the user message to one analytics query. "
+        "CRITICAL: `query` MUST be exactly one name from the allow-list below, or null. "
+        "Do not invent query names. If unsure or the user wants a story/summary with no clear metric, return null.\n"
+        f"Allowed query names exactly: {allowed}.\n"
         "Respond with JSON only: {\"query\": <name or null>, \"params\": { ... }}. "
         "params for snapshot_portfolio_trend may include limit_points (int) and optional on_date (YYYY-MM-DD) "
         "when the user names a calendar day. "
         "params for supplier_snapshot_series must include supplier_id when relevant. "
-        "params for supplier_risk_trend must include supplier_id; optional limit_points (int). "
+        "params for supplier_risk_trend must include supplier_id; optional mode (full|day|range), "
+        "on_date (YYYY-MM-DD for day), on_date_start/on_date_end for range, limit_points (int). "
         "combined_auto_alerts_and_critical_alternates takes no params (open AUTO alert counts + critical alternate pool). "
         "alternate_ranking_help: params country (e.g. USA, CHINA) when user asks about alternates by region without a focal V###. "
         "params for supplier_subscore_ranking: component_group (geo_components|perf_components|fin_components|dep_components), "
-        "component_key (exact key from catalog below), optional limit (int, default 15). "
+        "component_key (exact key from catalog below), optional limit (int, default 15, max 100). "
         f"{sk_catalog}"
         "critical_supplier_list may include pillar (overall|operational|financial|geopolitical|dependency) and optional "
         "level (LOW|MEDIUM|HIGH|CRITICAL), default CRITICAL. "
         "Never map summarize/summary/themes/narrative/executive overview/portfolio story questions to top_risk_suppliers "
         "or other ranked lists — those need open-ended chat, not a metrics query. "
+        "top_risk_suppliers: optional params pillar, limit (1–50), and **country** (e.g. USA, CHINA, VIETNAM) when the user restricts by geography. "
         "If the message is not answerable with these queries, use {\"query\": null, \"params\": {}}."
     )
-    try:
-        out = azure_llm.classify_intent_json(system, message.strip()[:2000])
-    except Exception:
-        logger.exception("nl_analytics route_llm failed")
+    out: dict[str, Any] | None = None
+    for attempt in range(2):
+        try:
+            out = azure_llm.classify_intent_json(system, message.strip()[:2000])
+            break
+        except Exception:
+            logger.exception("nl_analytics route_llm failed (attempt %s)", attempt + 1)
+            if attempt == 1:
+                return None, {}
+    if not isinstance(out, dict):
         return None, {}
     q = out.get("query")
     if q is None or (isinstance(q, str) and not q.strip()):
         return None, {}
     q = str(q).strip()
+    q = _LLM_QUERY_ALIASES.get(q, q)
     if q not in metrics_api.ALLOWED_QUERIES:
+        logger.warning("route_llm produced non-allow-listed query %r — ignoring", out.get("query"))
         return None, {}
     params = out.get("params")
     if not isinstance(params, dict):
         params = {}
+    params = merge_context_params(q, params, message)
     return q, params
 
 
@@ -687,22 +1090,65 @@ def run_nl_analytics(
     if not text:
         return {"error": "message is required"}
 
+    # Rules first for deterministic intents; LLM acts as fallback.
+    q: str | None = None
+    params: dict[str, Any] = {}
+    source = "none"
     q, params = route_rules(text)
-    source = "rules"
-    if q is None and use_llm_fallback:
+    if q == "ambiguous_query":
+        return {
+            "query": q,
+            "params": params,
+            "summary_text": _ambiguous_query_summary(params),
+            "source": "rules",
+        }
+    if q:
+        source = "rules"
+    if q is None and use_llm_fallback and azure_llm.llm_configured():
         q, params = route_llm(text)
-        source = "llm" if q else "none"
+        if q:
+            source = "llm"
 
     if q is None:
         return _answer_with_llm_general(text, get_overview)
 
+    params = merge_context_params(q, params, text)
+
     try:
-        if q == "snapshot_portfolio_trend":
+        if q == "supplier_risk_trend":
+            params = apply_supplier_trend_date_params(q, params, text)
+        elif q in ("snapshot_portfolio_trend", "supplier_snapshot_series", "supplier_trend_movers"):
             d = extract_trend_anchor_date(text)
             if d:
                 params = dict(params)
                 params["on_date"] = d
         result = metrics_api.run_query(q, params, srm_root=srm_root, get_overview=get_overview)
+        if isinstance(result, dict) and result.get("note") == "no data" and not result.get("error"):
+            return {
+                "query": q,
+                "params": params,
+                "result": result,
+                "summary_text": "No data available for this query.",
+                "source": source,
+            }
+        if isinstance(result, dict) and result.get("error"):
+            logger.info(
+                "nl_analytics: metrics returned soft error %s for query=%s — general LLM fallback",
+                result.get("error"),
+                q,
+            )
+            if use_llm_fallback and azure_llm.llm_configured():
+                gen = _answer_with_llm_general(text, get_overview)
+                gen["routed_query"] = q
+                gen["metrics_fallback_reason"] = result.get("error")
+                return gen
+            return {
+                "error": result.get("message") or str(result.get("error")),
+                "query": q,
+                "params": params,
+                "source": source,
+                "result": result,
+            }
     except ValueError as e:
         return {"error": str(e), "query": q, "params": params, "source": source}
     except Exception as e:
@@ -724,7 +1170,11 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
         if query == "alert_statistics":
             n = int(result.get("overall_critical_supplier_count") or 0)
             um = (user_message or "").lower()
-            want_names = any(
+            if result.get("count_only") and not result.get("list_suppliers"):
+                return (
+                    f"**Critical supplier count:** **{n}** (overall CRITICAL in the latest overview — same basis as the dashboard critical-alerts rail)."
+                )
+            want_names = bool(result.get("list_suppliers")) or any(
                 w in um for w in ("which", "who", "name", "list", "show me")
             )
             lines = [
@@ -809,6 +1259,12 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
         if query == "store_health":
             return f"SQLite: {result.get('sqlite_path')}. RAG chunks: {result.get('rag_chunks')}."
 
+        if query == "metric_explanation":
+            if result.get("error"):
+                allowed = result.get("allowed") or []
+                return f"Unknown metric. Supported: **{', '.join(str(x) for x in allowed)}**."
+            return str(result.get("explanation") or "")
+
         if query == "snapshot_portfolio_trend":
             pts = result.get("points") or []
             note = result.get("note")
@@ -840,32 +1296,48 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
                     "Ask for the full time series without a date to see every batch timestamp.",
                 ]
                 return "\n".join(x for x in lines if x != "")
-            lines = [
-                f"**Portfolio snapshot trend** — {len(pts)} batch row(s)"
-                + (f" (filtered to **{on_d}**)" if on_d else "") + ".",
-            ]
+
+            # Full series: points are newest-first (see snapshot_portfolio_trend SQL). Compact chat output only.
+            latest = pts[0]
+            prev = pts[1] if len(pts) > 1 else None
+
+            def _fov(p: dict[str, Any]) -> float | None:
+                v = p.get("avg_overall")
+                if v is None:
+                    return None
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    return None
+
+            latest_val = _fov(latest)
+            prev_val = _fov(prev) if prev else None
+            delta = (latest_val - prev_val) if latest_val is not None and prev_val is not None else None
+            if delta is None:
+                direction = "→ stable"
+            elif delta > 0:
+                direction = "↑ worsening"
+            elif delta < 0:
+                direction = "↓ improving"
+            else:
+                direction = "→ stable"
+
+            ts_latest = latest.get("batch_ts") or latest.get("captured_at") or "—"
+            ts_prev = (prev.get("batch_ts") or prev.get("captured_at") or "—") if prev else "—"
+
+            lines2 = ["**Portfolio trend** (portfolio mean overall risk per snapshot batch)"]
             if note:
-                lines.append(str(note))
-            for p in pts[:15]:
-                ts = p.get("batch_ts") or p.get("captured_at") or "—"
-                avg_ov = p.get("avg_overall")
-                avg_perf = p.get("avg_performance")
-                avg_geo = p.get("avg_geo")
-                avg_fin = p.get("avg_financial")
-                avg_dep = p.get("avg_dependency")
-                count = p.get("supplier_count")
-                line = (
-                    f"  {ts}: overall={avg_ov}, operational={avg_perf}, financial={avg_fin}, "
-                    f"geo={avg_geo}, dependency={avg_dep}"
-                )
-                if count:
-                    line += f", n={count}"
-                lines.append(line)
-            if len(pts) > 15:
-                lines.append(f"  … ({len(pts) - 15} more not shown)")
-            if on_d:
-                lines.append(f"_Tip: for **{on_d}** only, the assistant returns the **single day-average row** above when the date is detected in your question._")
-            return "\n".join(lines)
+                lines2.append(str(note))
+            if latest_val is not None:
+                lines2.append(f"**Latest overall:** **{round(latest_val, 2)}**/100 (`{ts_latest}`)")
+            else:
+                lines2.append(f"**Latest batch:** `{ts_latest}` (overall average not available)")
+            if prev is not None and delta is not None:
+                lines2.append(f"**Change vs previous batch** (`{ts_prev}`): **{round(delta, 2):+.2f}** {direction}")
+            elif len(pts) == 1:
+                lines2.append("_Only one batch in scope — no prior batch to compare._")
+            lines2.append(f"_({len(pts)} batch row(s) on file; full series omitted for readability.)_")
+            return "\n".join(lines2)
 
         if query == "snapshot_daily_trend":
             pts = result.get("points") or []
@@ -905,11 +1377,95 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
             return "\n".join(lines)
 
         if query == "supplier_risk_trend":
-            sid = result.get("supplier_id")
-            direction = result.get("trend_direction", "stable")
-            change = result.get("risk_change")
+            if result.get("error"):
+                return str(result.get("message") or result.get("error"))
+            sid = result.get("supplier_id") or "—"
+            mode = str(result.get("mode") or "full").strip().lower()
+            direction = result.get("trend") or result.get("trend_direction", "stable")
+            change = result.get("change")
+            if change is None:
+                change = result.get("risk_change")
             arrow = result.get("trend_arrow", "")
-            return f"**{sid} Risk Trend**: {arrow} {direction} (change: {change})"
+            newest_ts = result.get("last_captured_at") or result.get("newest_captured_at") or "—"
+            prev_ts = result.get("first_captured_at") or result.get("previous_captured_at") or "—"
+            on_new = result.get("overall_last")
+            if on_new is None:
+                on_new = result.get("overall_newest")
+            on_prev = result.get("overall_first")
+            if on_prev is None:
+                on_prev = result.get("overall_previous")
+            pd = result.get("pillar_delta") or {}
+            avg = result.get("avg_overall")
+            npt = result.get("points_available")
+            mode_lbl = {"full": "**Full history** (mean over all matching snapshots; trend = oldest → newest)", "day": "**Single day**", "range": "**Date range**"}.get(mode, mode)
+            lines = [
+                f"**{sid} — risk trend** {mode_lbl}",
+                f"**Direction:** {arrow} **{direction}** · **Δ overall (first → last chronologically):** **{change}** · **Rows in scope:** {npt}",
+            ]
+            if avg is not None:
+                lines.append(f"**Mean overall score** (this scope): **{avg}**/100")
+            lines.append(f"**Endpoints:** {on_prev} (`{prev_ts}`) → **{on_new}** (`{newest_ts}`).")
+            if isinstance(pd, dict) and any(pd.get(k) is not None for k in (
+                "performance_score", "financial_score", "geo_score", "dependency_score",
+            )):
+                lines.append(
+                    "**Pillar deltas** (last − first in scope): "
+                    f"operational {pd.get('performance_score')}, financial {pd.get('financial_score')}, "
+                    f"geopolitical {pd.get('geo_score')}, dependency {pd.get('dependency_score')}."
+                )
+                _plab = {
+                    "performance_score": "operational",
+                    "financial_score": "financial",
+                    "geo_score": "geopolitical",
+                    "dependency_score": "dependency",
+                }
+                signed = {k: v for k, v in pd.items() if v is not None and k in _plab}
+                if signed:
+                    try:
+                        max_k = max(signed, key=lambda kk: abs(float(signed[kk])))
+                        mv = float(signed[max_k])
+                        lines.append(
+                            f"**Key driver (largest |Δ|):** {_plab.get(max_k, max_k)} "
+                            f"({mv:+.2f})"
+                        )
+                    except (TypeError, ValueError):
+                        pass
+            snaps = list(result.get("day_snapshots") or result.get("snapshots") or [])
+            if mode == "day" and snaps:
+                lines.append("**Snapshots that day (sample):**")
+                for p in snaps[:3]:
+                    ts = p.get("captured_at") or p.get("timestamp") or "—"
+                    ov = p.get("overall_score")
+                    if ov is None:
+                        ov = p.get("overall")
+                    lines.append(f"  • `{ts}` — overall **{ov}**")
+                if len(snaps) > 3:
+                    lines.append(f"  … ({len(snaps) - 3} more snapshots not shown)")
+            if result.get("note"):
+                lines.append(str(result.get("note")))
+            lines.append("_Ask for **snapshot history** or **series** for a raw time series export._")
+            return "\n".join(lines)
+
+        if query == "supplier_comparison":
+            sups = result.get("suppliers") or []
+            missing = result.get("missing_supplier_ids") or []
+            if not sups:
+                miss = (", ".join(str(x) for x in missing)) if missing else "requested IDs"
+                return f"No matching suppliers in the current overview for that comparison. Not found: **{miss}**."
+            lines = ["**Supplier comparison** (current overview scores)"]
+            for s in sups:
+                sid = s.get("supplier_id")
+                sn = (s.get("supplier_name") or "").strip()
+                co = s.get("country") or ""
+                ov = s.get("overall_risk_score")
+                pl = str(s.get("overall_risk_level") or "").upper()
+                name = f" ({sn})" if sn else ""
+                lines.append(
+                    f"  • **{sid}**{name} — {co} — overall **{ov}** [{pl}]"
+                )
+            if missing:
+                lines.append(f"_Not found in overview:_ {', '.join(str(x) for x in missing)}")
+            return "\n".join(lines)
 
         if query == "supplier_subscore_ranking":
             sups = result.get("suppliers") or []
@@ -928,6 +1484,8 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
         if query == "top_risk_suppliers":
             sups = result.get("suppliers") or []
             pillar = result.get("pillar", "overall")
+            ord_s = str(result.get("order") or "desc").strip().lower()
+            asc = ord_s == "asc"
             um = (user_message or "").lower()
             ask_one = bool(
                 re.search(r"\bwhich supplier\b", um)
@@ -935,7 +1493,7 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
                 or (
                     "which " in um
                     and "supplier" in um
-                    and "highest" in um
+                    and ("highest" in um or "lowest" in um or "best" in um or "least" in um)
                     and not any(x in um for x in ("top 10", "top ten", "list all", "show all", "all supplier"))
                 )
             )
@@ -947,11 +1505,32 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
                 score = s.get("score")
                 level = s.get("level") or ""
                 name_part = f" ({sn})" if sn else ""
+                if asc:
+                    return (
+                        f"**Lowest-risk supplier** ({pillar.title()}): **{sid}**{name_part} — **{country}** — "
+                        f"score **{score}** [{level}]."
+                    )
                 return (
                     f"**Highest-risk supplier** ({pillar.title()}): **{sid}**{name_part} — **{country}** — "
                     f"score **{score}** [{level}]."
                 )
-            lines = [f"**Top {len(sups)} Riskiest Suppliers** ({pillar.title()} risk)"]
+            cf = result.get("country_filter")
+            cfs = result.get("countries_filter")
+            lim_show = len(sups)
+            if asc:
+                head = (
+                    f"**Top {lim_show} lowest-risk suppliers** ({pillar.title()} risk — **lowest scores first**; "
+                    f"not the riskiest list)"
+                )
+            else:
+                head = (
+                    f"**Top {lim_show} highest-risk suppliers** ({pillar.title()} risk — **highest scores first**)"
+                )
+            if cf:
+                head += f" — **{cf}** only"
+            elif cfs:
+                head += f" — **{' & '.join(cfs)}** only"
+            lines = [head]
             for i, s in enumerate(sups, 1):
                 sid = s.get("supplier_id")
                 sn = s.get("supplier_name") or ""
@@ -999,11 +1578,25 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
                     f"({hi.get('supplier_count')} suppliers)."
                 )
                 return "\n".join(lines)
+            if fact == "avg_overall_min":
+                lo = result.get("lowest")
+                if not lo:
+                    return lines[0] + "\n\nInsufficient country averages."
+                lines.append(
+                    f"**Lowest average overall risk (country):** **{lo.get('country')}** — **{lo.get('avg_overall_risk')}**/100 "
+                    f"({lo.get('supplier_count')} suppliers)."
+                )
+                return "\n".join(lines)
             return lines[0]
 
         if query == "country_risk_summary":
             countries = result.get("countries") or []
-            lines = ["**Country Risk Summary** — Ranked by HIGH+CRITICAL supplier count"]
+            if not countries:
+                return "No country-level data for this query (empty overview or filters returned no rows)."
+            if result.get("comparison") and len(countries) <= 3:
+                lines = ["**Country comparison** — ranked by HIGH+CRITICAL supplier count"]
+            else:
+                lines = ["**Country Risk Summary** — Ranked by HIGH+CRITICAL supplier count"]
             for c in countries[:15]:
                 name = c.get("country")
                 cnt = c.get("supplier_count")
@@ -1063,6 +1656,17 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
             return "\n".join(lines)
 
         if query == "pillar_level_distribution":
+            if result.get("comparison_financial_operational"):
+                total = result.get("total_suppliers", 0)
+                op = result.get("operational") or {}
+                fn = result.get("financial") or {}
+                return (
+                    f"**Operational vs financial risk bands** ({total} suppliers)\n"
+                    f"  • **Operational:** C={op.get('CRITICAL', 0)} H={op.get('HIGH', 0)} "
+                    f"M={op.get('MEDIUM', 0)} L={op.get('LOW', 0)}\n"
+                    f"  • **Financial:** C={fn.get('CRITICAL', 0)} H={fn.get('HIGH', 0)} "
+                    f"M={fn.get('MEDIUM', 0)} L={fn.get('LOW', 0)}"
+                )
             filt = result.get("filtered")
             if isinstance(filt, dict) and filt.get("pillar") and filt.get("level") is not None:
                 total = result.get("total_suppliers", 0)
@@ -1085,13 +1689,23 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
             lv = str(result.get("level") or "CRITICAL").upper()
             sups = result.get("suppliers") or []
             count = result.get("count", 0)
-            lines = [f"**{lv}** suppliers ({pillar.title()} pillar) — {count} total (showing up to 50)"]
+            cff = result.get("country_filter")
+            head = f"**{lv}** suppliers ({pillar.title()} pillar) — {count} total (showing up to 50)"
+            if cff:
+                head += f" — **{cff}** only"
+            lines = [head]
             for s in sups[:50]:
                 sid = s.get("supplier_id")
                 sn = s.get("supplier_name") or ""
                 country = s.get("country") or ""
                 score = s.get("score")
-                lines.append(f"  {sid} ({sn}) — {country} — Score: {score}")
+                sk = s.get("sub_kpis")
+                line = f"  {sid} ({sn}) — {country} — Score: {score}"
+                if isinstance(sk, dict) and sk:
+                    parts = [f"{k.replace('_risk','').replace('_',' ')}={v}" for k, v in sk.items() if v is not None]
+                    if parts:
+                        line += " — " + ", ".join(parts[:12])
+                lines.append(line)
             return "\n".join(lines)
 
         if query == "multi_pillar_critical":
@@ -1156,14 +1770,24 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
 
         if query == "supplier_trend_movers":
             direction = result.get("direction", "worsening")
+            mode = result.get("mode") or "full"
+            on_d = result.get("on_date")
             movers = result.get("suppliers") or []
             note = result.get("note")
             if note:
                 return note
+            scope = []
+            if on_d:
+                scope.append(f"calendar day **{on_d}** only")
+            if mode == "recent":
+                scope.append("comparing **latest vs previous** snapshot batch")
+            else:
+                scope.append("comparing **first vs latest** snapshot in history for each supplier")
+            scope_s = " (" + "; ".join(scope) + ")" if scope else ""
             if not movers:
-                return f"No suppliers show a clear {direction} risk trend between the latest two snapshots."
+                return f"No suppliers show a clear {direction} overall risk trend{scope_s}."
             label = "Improving" if direction == "improving" else "Worsening"
-            lines = [f"**{label} Risk Trend** — {len(movers)} suppliers"]
+            lines = [f"**{label} risk trend** — {len(movers)} suppliers{scope_s}"]
             for s in movers:
                 delta_str = f"{s['delta']:+.2f}"
                 lines.append(f"  {s['supplier_id']} ({s.get('supplier_name','')}) — {s['previous_score']:.1f} → {s['current_score']:.1f} ({delta_str}) [{s.get('current_level','')}]")
@@ -1220,7 +1844,7 @@ def _build_context_summary(get_overview: Callable[[], dict[str, Any]]) -> str:
         f"Portfolio: {n} suppliers. Average overall risk: {avg}.",
         f"Levels: {levels}.",
         f"Countries: {dict(sorted(countries.items(), key=lambda x: -x[1])[:12])}.",
-        "Top 10 riskiest suppliers:",
+        "Sample suppliers by overall score (highest-first order, not a “lowest risk” list):",
     ]
     for score, sid, name in top_by_risk[:10]:
         lines.append(f"  {sid} ({name}): {score}")
@@ -1283,7 +1907,10 @@ def _answer_with_llm_general(
     context = _build_context_summary(get_overview)
     system = (
         "You are a supply-chain risk analytics assistant. Answer the user's question using ONLY the portfolio "
-        "data below. Be specific, cite supplier IDs and scores. If the data doesn't contain the answer, say so.\n\n"
+        "data below. Be specific, cite supplier IDs and scores.\n"
+        "If the answer is not clearly supported by the data, reply exactly: "
+        "\"I cannot determine this from the available data.\" "
+        "Do not guess, extrapolate, or infer patterns not explicitly present.\n\n"
         f"--- PORTFOLIO DATA ---\n{context}\n--- END ---"
     )
     try:
